@@ -4,8 +4,11 @@ VERSION ?= $(shell git describe --tags --always --dirty 2>/dev/null || echo dev)
 LDFLAGS := -s -w -X main.version=$(VERSION)
 BIN := pudns
 PKG := ./cmd/pudns
+CONF_DIR ?= conf
+CHINA_LIST_REPO ?= https://github.com/felixonmars/dnsmasq-china-list.git
+CHINA_LIST_REF ?= master
 
-.PHONY: all build test vet fmt dist linux darwin windows clean tidy
+.PHONY: all build test vet fmt dist linux darwin windows clean tidy conf
 
 all: build
 
@@ -40,6 +43,15 @@ windows:
 	mkdir -p dist
 	CGO_ENABLED=0 GOOS=windows GOARCH=amd64 go build -trimpath -ldflags "$(LDFLAGS)" -o dist/$(BIN)-windows-x64.exe $(PKG)
 	CGO_ENABLED=0 GOOS=windows GOARCH=arm64 go build -trimpath -ldflags "$(LDFLAGS)" -o dist/$(BIN)-windows-arm64.exe $(PKG)
+
+conf:
+	@mkdir -p $(CONF_DIR)
+	@tmp=$$(mktemp -d); \
+	trap 'rm -rf "$$tmp"' EXIT; \
+	git clone --depth=1 --branch $(CHINA_LIST_REF) $(CHINA_LIST_REPO) "$$tmp/list" && \
+	$(MAKE) -C "$$tmp/list" raw && \
+	cp "$$tmp/list"/*.china.raw.txt $(CONF_DIR)/ && \
+	ls -lh $(CONF_DIR)/*.china.raw.txt
 
 clean:
 	rm -rf bin dist

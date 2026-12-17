@@ -17,7 +17,19 @@ yay -S pudns
 ## Usage
 
 ```bash
-pudns /path/to/pudns.hcl
+pudns -config /path/to/pudns.hcl [-v|-vv]
+```
+
+Log levels are controlled by repeated `-v` flags: default is `info`, `-v`
+enables debug logs (including anti-pollution packet drop logs with reason and
+cumulative counters), and `-vv` enables trace logs.
+
+Without `-test`, pudns starts the DNS server. With `-test`, it starts a
+temporary UDP listener on a loopback ephemeral port, sends one A-record query
+through the normal server path, logs each step, prints the response, and exits:
+
+```bash
+pudns -config /path/to/pudns.hcl -test www.google.com
 ```
 
 ## Config
@@ -69,17 +81,18 @@ rules = {
 
 ### Plain UDP upstream with anti-pollution filter
 
-When using a plain UDP upstream, enable the response signature filter to
-discard replies matching known DNS pollution patterns:
+When using a plain UDP upstream, enable the user-space filter:
 
 ```hcl
 upstream "oversea" {
-  type = "udp"
-  addr = "8.8.8.8:53"
-  anti_pollution = true
+  type   = "udp"
+  addr   = "8.8.8.8:53"
+  filter = "user"
 }
 ```
 
-The filter inspects UDP responses in userspace and skips suspicious packets,
-waiting for a genuine response until timeout. DoT upstreams remain the more
-robust option because they authenticate the transport.
+The `user` filter sends queries with `CD=1` and an EDNS0 OPT record with
+`DO=1`, then only accepts replies that keep the matching ID, echo `CD=1`, and
+include an OPT record. Other replies are skipped and logged with a drop
+reason until a genuine reply arrives or the query times out. DoT upstreams
+remain the more robust option because they authenticate the transport.

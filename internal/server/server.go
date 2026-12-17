@@ -2,7 +2,7 @@ package server
 
 import (
 	"fmt"
-	"log"
+	"log/slog"
 	"time"
 
 	"github.com/miekg/dns"
@@ -59,7 +59,7 @@ func New(cfg *config.Config) (s *Server, err error) {
 
 // ServeDNS implements dns.Handler
 func (s *Server) ServeDNS(w dns.ResponseWriter, r *dns.Msg) {
-	log.Print(r.Question)
+	slog.Info("query", "question", r.Question)
 
 	req := &request.Request{R: r}
 
@@ -68,11 +68,11 @@ func (s *Server) ServeDNS(w dns.ResponseWriter, r *dns.Msg) {
 		m.Id = r.Id
 		err := w.WriteMsg(m)
 		if err != nil {
-			log.Printf("write msg: %v", err)
+			slog.Error("write msg", "err", err)
 			return
 		}
 
-		log.Printf("cache hit for %s", req.ID())
+		slog.Info("cache hit", "id", req.ID())
 		return
 	}
 
@@ -82,13 +82,13 @@ func (s *Server) ServeDNS(w dns.ResponseWriter, r *dns.Msg) {
 		if !m.IsMatch(req) {
 			continue
 		}
-		log.Printf("rule %s matched, served via %s", m.Name(), s.rules[m.Name()].Name())
+		slog.Info("rule matched", "rule", m.Name(), "upstream", s.rules[m.Name()].Name())
 
 		up = s.rules[m.Name()]
 		break
 	}
 	if up == nil {
-		log.Printf("no rules matched, served via %s", s.rules["default"].Name())
+		slog.Info("no rules matched", "upstream", s.rules["default"].Name())
 
 		up = s.rules["default"]
 	}
@@ -101,7 +101,7 @@ func (s *Server) ServeDNS(w dns.ResponseWriter, r *dns.Msg) {
 
 	err = w.WriteMsg(m)
 	if err != nil {
-		log.Printf("dns response write failed: %v", err)
+		slog.Error("dns response write failed", "err", err)
 		return
 	}
 
