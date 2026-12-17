@@ -20,9 +20,10 @@ yay -S pudns
 pudns -config /path/to/pudns.hcl [-v|-vv]
 ```
 
-Log levels are controlled by repeated `-v` flags: default is `info`, `-v`
-enables debug logs (including anti-pollution packet drop logs with reason and
-cumulative counters), and `-vv` enables trace logs.
+Log levels are controlled by repeated `-v` flags: default is `info` (startup
+and errors only). `-v` enables debug logs (per-query, rule matching, cache hit,
+and anti-pollution drop logs with reason and cumulative counters), and `-vv`
+enables trace logs with per-packet detail.
 
 Without `-test`, pudns starts the DNS server. With `-test`, it starts a
 temporary UDP listener on a loopback ephemeral port, sends one A-record query

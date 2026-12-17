@@ -8,7 +8,7 @@ CONF_DIR ?= conf
 CHINA_LIST_REPO ?= https://github.com/felixonmars/dnsmasq-china-list.git
 CHINA_LIST_REF ?= master
 
-.PHONY: all build test vet fmt dist linux darwin windows clean tidy conf
+.PHONY: all build test vet fmt bench dist linux darwin windows clean tidy conf
 
 all: build
 
@@ -20,6 +20,9 @@ tidy:
 
 test:
 	go test -race ./...
+
+bench:
+	go test -run '^$$' -bench . -benchmem ./...
 
 vet:
 	go vet ./...

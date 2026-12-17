@@ -3,12 +3,13 @@ package server
 import (
 	"fmt"
 	"log/slog"
+	"sync"
 	"time"
 
 	"github.com/miekg/dns"
-	"github.com/patrickmn/go-cache"
 
 	"github.com/elnx/pudns/internal/config"
+	"github.com/elnx/pudns/internal/logging"
 	"github.com/elnx/pudns/internal/match"
 	"github.com/elnx/pudns/internal/request"
 	"github.com/elnx/pudns/internal/upstream"
@@ -20,13 +21,13 @@ type Server struct {
 	matchers  []match.Match
 	rules     map[string]upstream.Upstream // match rules -> upstream
 
-	c *cache.Cache
+	c *responseCache
 }
 
 // New will create a new dns server
 func New(cfg *config.Config) (s *Server, err error) {
 	s = &Server{
-		c: cache.New(600*time.Second, 30*time.Minute),
+		c: newResponseCache(600*time.Second, time.Minute),
 	}
 
 	// Setup streams
@@ -59,38 +60,44 @@ func New(cfg *config.Config) (s *Server, err error) {
 
 // ServeDNS implements dns.Handler
 func (s *Server) ServeDNS(w dns.ResponseWriter, r *dns.Msg) {
-	slog.Info("query", "question", r.Question)
+	debug := logging.Enabled(slog.LevelDebug)
+	if debug {
+		slog.Debug("query", "question", r.Question)
+	}
 
-	req := &request.Request{R: r}
-
-	if v, ok := s.c.Get(req.ID()); ok {
-		m := v.(*dns.Msg)
-		m.Id = r.Id
-		err := w.WriteMsg(m)
-		if err != nil {
+	key := request.KeyOf(r)
+	if wire, ok := s.c.get(key); ok {
+		if err := writeCachedResponse(w, wire, r.Id); err != nil {
 			slog.Error("write msg", "err", err)
 			return
 		}
-
-		slog.Info("cache hit", "id", req.ID())
+		if debug {
+			slog.Debug("cache hit", "name", key.Name, "qtype", key.Qtype)
+		}
 		return
 	}
 
+	req := &request.Request{R: r}
 	var up upstream.Upstream
-
 	for _, m := range s.matchers {
 		if !m.IsMatch(req) {
 			continue
 		}
-		slog.Info("rule matched", "rule", m.Name(), "upstream", s.rules[m.Name()].Name())
-
 		up = s.rules[m.Name()]
+		if debug {
+			ruleName := ""
+			if up != nil {
+				ruleName = up.Name()
+			}
+			slog.Debug("rule matched", "rule", m.Name(), "upstream", ruleName)
+		}
 		break
 	}
 	if up == nil {
-		slog.Info("no rules matched", "upstream", s.rules["default"].Name())
-
 		up = s.rules["default"]
+		if debug {
+			slog.Debug("no rules matched", "upstream", up.Name())
+		}
 	}
 
 	m, err := up.ServeDNS(req)
@@ -99,8 +106,12 @@ func (s *Server) ServeDNS(w dns.ResponseWriter, r *dns.Msg) {
 		m.SetRcode(r, dns.RcodeServerFailure)
 	}
 
-	err = w.WriteMsg(m)
+	packed, err := m.Pack()
 	if err != nil {
+		slog.Error("dns response pack failed", "err", err)
+		return
+	}
+	if _, err := w.Write(packed); err != nil {
 		slog.Error("dns response write failed", "err", err)
 		return
 	}
@@ -109,10 +120,39 @@ func (s *Server) ServeDNS(w dns.ResponseWriter, r *dns.Msg) {
 		return
 	}
 
+	ttl := time.Duration(0)
 	if len(m.Answer) > 0 {
-		s.c.Set(req.ID(), m.Copy(), time.Duration(m.Answer[0].Header().Ttl)*time.Second)
-	} else {
-		s.c.Set(req.ID(), m.Copy(), 0)
+		ttl = time.Duration(m.Answer[0].Header().Ttl) * time.Second
 	}
-	return
+	s.c.set(key, packed, ttl)
+}
+
+var wireBufPool = sync.Pool{
+	New: func() any {
+		b := make([]byte, 4096)
+		return &b
+	},
+}
+
+func writeCachedResponse(w dns.ResponseWriter, wire []byte, id uint16) error {
+	bp := wireBufPool.Get().(*[]byte)
+	buf := *bp
+	pooled := true
+	if cap(buf) < len(wire) {
+		wireBufPool.Put(bp)
+		buf = make([]byte, len(wire))
+		pooled = false
+	} else {
+		buf = buf[:len(wire)]
+	}
+	copy(buf, wire)
+	buf[0] = byte(id >> 8)
+	buf[1] = byte(id)
+	_, err := w.Write(buf)
+	if pooled {
+		buf = buf[:cap(buf)]
+		*bp = buf
+		wireBufPool.Put(bp)
+	}
+	return err
 }

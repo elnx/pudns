@@ -5,7 +5,6 @@ go 1.27.0
 require (
 	github.com/hashicorp/hcl/v2 v2.26.0
 	github.com/miekg/dns v1.1.74
-	github.com/patrickmn/go-cache v2.1.0+incompatible
 )
 
 require (

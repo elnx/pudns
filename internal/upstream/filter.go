@@ -156,21 +156,25 @@ func exchangeWithFilter(c *dns.Client, m *dns.Msg, a string, stats *dropCounter)
 	if err = co.WriteMsg(m); err != nil {
 		return nil, 0, err
 	}
-	slog.Debug("upstream query sent",
-		"upstream", a,
-		"id", m.Id,
-		"cd", m.CheckingDisabled,
-		"edns", opt != nil)
+	if logging.Enabled(slog.LevelDebug) {
+		slog.Debug("upstream query sent",
+			"upstream", a,
+			"id", m.Id,
+			"cd", m.CheckingDisabled,
+			"edns", opt != nil)
+	}
 
 	for {
 		pkt, err := co.ReadMsgHeader(nil)
 		if errors.Is(err, dns.ErrShortRead) {
 			total, reasonTotal := stats.record(reasonMalformedPacket)
-			slog.Debug("drop malformed response",
-				"upstream", a,
-				"reason", reasonMalformedPacket,
-				"total", total,
-				"reason_total", reasonTotal)
+			if logging.Enabled(slog.LevelDebug) {
+				slog.Debug("drop malformed response",
+					"upstream", a,
+					"reason", reasonMalformedPacket,
+					"total", total,
+					"reason_total", reasonTotal)
+			}
 			continue
 		}
 		if err != nil {
@@ -180,58 +184,68 @@ func exchangeWithFilter(c *dns.Client, m *dns.Msg, a string, stats *dropCounter)
 		r := new(dns.Msg)
 		if err := r.Unpack(pkt); err != nil {
 			total, reasonTotal := stats.record(reasonMalformedPacket)
-			slog.Debug("drop malformed response",
-				"upstream", a,
-				"bytes", len(pkt),
-				"err", err,
-				"reason", reasonMalformedPacket,
-				"total", total,
-				"reason_total", reasonTotal)
+			if logging.Enabled(slog.LevelDebug) {
+				slog.Debug("drop malformed response",
+					"upstream", a,
+					"bytes", len(pkt),
+					"err", err,
+					"reason", reasonMalformedPacket,
+					"total", total,
+					"reason_total", reasonTotal)
+			}
 			continue
 		}
 
-		slog.Log(context.Background(), logging.LevelTrace, "upstream response detail",
-			"upstream", a,
-			"wire_len", len(pkt),
-			"id", r.Id,
-			"qr", r.Response,
-			"opcode", r.Opcode,
-			"aa", r.Authoritative,
-			"tc", r.Truncated,
-			"rd", r.RecursionDesired,
-			"ra", r.RecursionAvailable,
-			"ad", r.AuthenticatedData,
-			"cd", r.CheckingDisabled,
-			"rcode", dns.RcodeToString[r.Rcode],
-			"questions", len(r.Question),
-			"answers", len(r.Answer),
-			"authority", len(r.Ns),
-			"extra", len(r.Extra))
-		slog.Debug("upstream response received",
-			"upstream", a,
-			"id", r.Id,
-			"query_id", m.Id,
-			"cd", r.CheckingDisabled,
-			"answers", len(r.Answer),
-			"extra", len(r.Extra),
-			"rcode", dns.RcodeToString[r.Rcode])
+		if logging.Enabled(logging.LevelTrace) {
+			slog.Log(context.Background(), logging.LevelTrace, "upstream response detail",
+				"upstream", a,
+				"wire_len", len(pkt),
+				"id", r.Id,
+				"qr", r.Response,
+				"opcode", r.Opcode,
+				"aa", r.Authoritative,
+				"tc", r.Truncated,
+				"rd", r.RecursionDesired,
+				"ra", r.RecursionAvailable,
+				"ad", r.AuthenticatedData,
+				"cd", r.CheckingDisabled,
+				"rcode", dns.RcodeToString[r.Rcode],
+				"questions", len(r.Question),
+				"answers", len(r.Answer),
+				"authority", len(r.Ns),
+				"extra", len(r.Extra))
+		}
+		if logging.Enabled(slog.LevelDebug) {
+			slog.Debug("upstream response received",
+				"upstream", a,
+				"id", r.Id,
+				"query_id", m.Id,
+				"cd", r.CheckingDisabled,
+				"answers", len(r.Answer),
+				"extra", len(r.Extra),
+				"rcode", dns.RcodeToString[r.Rcode])
+		}
 
 		if reason := filterDropReason(r, m); reason != "" {
 			total, reasonTotal := stats.record(reason)
-			slog.Debug("drop suspicious response",
-				"upstream", a,
-				"id", r.Id,
-				"reason", reason,
-				"total", total,
-				"reason_total", reasonTotal)
+			if logging.Enabled(slog.LevelDebug) {
+				slog.Debug("drop suspicious response",
+					"upstream", a,
+					"id", r.Id,
+					"reason", reason,
+					"total", total,
+					"reason_total", reasonTotal)
+			}
 			continue
 		}
 
-		slog.Debug("upstream response accepted",
-			"upstream", a,
-			"id", r.Id,
-			"answers", len(r.Answer),
-			"extra", len(r.Extra))
+		if logging.Enabled(slog.LevelDebug) {
+			slog.Debug("upstream response accepted",
+				"upstream", a,
+				"id", r.Id,
+				"answers", len(r.Answer),
+				"extra", len(r.Extra))
+		}
 		return r, time.Since(t), nil
 	}
 }

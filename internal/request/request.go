@@ -7,11 +7,28 @@ import (
 	"github.com/miekg/dns"
 )
 
+// Key identifies a request for response caching.
+type Key struct {
+	Name        string // lowercase qname
+	Qtype       uint16
+	HasQuestion bool
+}
+
+// KeyOf builds a cache key directly from a DNS message without allocating a Request.
+func KeyOf(r *dns.Msg) Key {
+	if r == nil || len(r.Question) == 0 {
+		return Key{Name: "."}
+	}
+	q := r.Question[0]
+	return Key{Name: strings.ToLower(q.Name), Qtype: q.Qtype, HasQuestion: true}
+}
+
 // Request contains some connection state and is useful in plugin.
 type Request struct {
 	R *dns.Msg
 
 	name string // lowercase qname.
+	id   string
 }
 
 // Name will return the request's domain name
@@ -28,7 +45,7 @@ func (r *Request) Name() string {
 		return "."
 	}
 
-	r.name = strings.ToLower(dns.Name(r.R.Question[0].Name).String())
+	r.name = strings.ToLower(r.R.Question[0].Name)
 	return r.name
 }
 
@@ -42,5 +59,9 @@ func (r *Request) Type() string {
 
 // ID will return the unique ID of this request
 func (r *Request) ID() string {
-	return r.Name() + " " + r.Type()
+	if r.id != "" {
+		return r.id
+	}
+	r.id = r.Name() + " " + r.Type()
+	return r.id
 }

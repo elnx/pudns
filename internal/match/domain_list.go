@@ -18,8 +18,7 @@ type domainList struct {
 
 	Path string `hcl:"path"`
 
-	m  map[string]struct{}
-	fn func(domain string) bool
+	m map[string]struct{}
 }
 
 func newDomainList(cfg *Config) (d *domainList, err error) {
@@ -35,6 +34,7 @@ func newDomainList(cfg *Config) (d *domainList, err error) {
 	if err != nil {
 		return nil, fmt.Errorf("new domain list: %w", err)
 	}
+	defer file.Close()
 
 	s := bufio.NewScanner(file)
 	d.m = make(map[string]struct{})
@@ -50,7 +50,7 @@ func newDomainList(cfg *Config) (d *domainList, err error) {
 }
 
 func (d *domainList) IsMatch(r *request.Request) bool {
-	return d.fn(r.Name())
+	return d.in(r.Name())
 }
 
 func (d *domainList) Name() string {
@@ -58,12 +58,15 @@ func (d *domainList) Name() string {
 }
 
 func (d *domainList) in(domain string) bool {
-	s := strings.Split(domain, ".")
-	for i := 0; i < len(s)-1; i++ {
-		_, ok := d.m[strings.Join(s[i:], ".")]
-		if ok {
+	for i := 0; i < len(domain); {
+		if _, ok := d.m[domain[i:]]; ok {
 			return true
 		}
+		dot := strings.IndexByte(domain[i:], '.')
+		if dot < 0 {
+			return false
+		}
+		i += dot + 1
 	}
 	return false
 }
@@ -75,8 +78,5 @@ func NewInDomainList(cfg *Config) (m Match, err error) {
 		return nil, fmt.Errorf("new in domain list: %w", err)
 	}
 
-	d.fn = func(domain string) bool {
-		return d.in(domain)
-	}
 	return d, nil
 }
