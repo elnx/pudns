@@ -11,12 +11,11 @@ import (
 	"github.com/miekg/dns"
 
 	"github.com/elnx/pudns/internal/config"
+	"github.com/elnx/pudns/internal/logging"
 	"github.com/elnx/pudns/internal/server"
 )
 
 var version = "dev"
-
-const levelTrace = slog.Level(-8)
 
 type verbosityFlag int
 
@@ -52,17 +51,6 @@ func expandVerboseFlags(args []string) []string {
 	return out
 }
 
-func levelForVerbosity(v int) slog.Level {
-	switch {
-	case v >= 2:
-		return levelTrace
-	case v == 1:
-		return slog.LevelDebug
-	default:
-		return slog.LevelInfo
-	}
-}
-
 func main() {
 	var configPath string
 	var testDomain string
@@ -91,7 +79,7 @@ func main() {
 	}
 
 	slog.SetDefault(slog.New(slog.NewTextHandler(os.Stderr, &slog.HandlerOptions{
-		Level: levelForVerbosity(int(verbosity)),
+		Level: logging.LevelForVerbosity(int(verbosity)),
 	})))
 
 	slog.Info("pudns starting", "version", version)

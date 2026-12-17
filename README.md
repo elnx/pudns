@@ -96,3 +96,47 @@ The `user` filter sends queries with `CD=1` and an EDNS0 OPT record with
 include an OPT record. Other replies are skipped and logged with a drop
 reason until a genuine reply arrives or the query times out. DoT upstreams
 remain the more robust option because they authenticate the transport.
+
+### Kernel filter mode (neatdns iptables/BPF rules)
+
+`filter = "kernel"` assumes the host already has neatdns's iptables/BPF
+rules installed; pudns does not install or emulate them itself. The Go side
+sends the same query shape as BIND9 (`CD=1`, EDNS0 `DO=1`) and relies on
+the kernel rules to drop polluted replies before they reach the UDP socket.
+
+Required iptables configuration (same rules as `neatdns/.docker/pre-run`;
+adjust the upstream source IPs to match your configured upstreams):
+
+```bash
+iptables -N UPSTREAM
+iptables -A INPUT -s 8.8.4.4 -j UPSTREAM
+iptables -A INPUT -s 8.8.8.8 -j UPSTREAM
+iptables -A UPSTREAM -p udp -m udp --sport 53 -m bpf --bytecode "55,40 0 0 20,21 0 52 53,32 0 0 36,21 0 7 1,40 0 0 30,21 0 48 33792,32 0 0 32,21 0 46 65537,40 0 0 24,20 0 0 11,5 0 0 10,21 0 42 0,32 0 0 32,21 3 0 65537,21 0 39 65536,40 0 0 30,21 23 37 33152,40 0 0 30,84 0 0 65487,21 25 0 34176,40 0 0 24,7 0 0 0,64 0 0 4,21 6 0 704850048,21 12 0 3222011905,21 0 28 536936448,64 0 0 8,21 0 26 0,64 0 0 12,21 10 24 0,64 0 0 4294967294,37 22 0 255,53 0 21 64,64 0 0 12,21 0 19 4207849484,64 0 0 16,21 3 17 9694,64 0 0 10,37 15 0 255,53 0 14 64,32 0 0 4,21 11 0 0,21 11 0 16384,84 0 0 65535,21 8 9 16384,40 0 0 6,21 0 7 0,40 0 0 24,7 0 0 0,64 0 0 6,21 0 3 65537,64 0 0 10,21 0 1 60,6 0 0 1,6 0 0 0" -j DROP
+iptables -A UPSTREAM -p tcp -m tcp --sport 53 --tcp-flags RST RST -j DROP
+```
+
+This requires Linux with iptables `-m bpf` support and root or
+`CAP_NET_ADMIN`. With these rules the filtering effect matches neatdns:
+polluted UDP replies and forged TCP RSTs from upstream port 53 are dropped by
+the kernel.
+
+```hcl
+upstream "oversea" {
+  type   = "udp"
+  addr   = "8.8.8.8:53"
+  filter = "kernel"
+}
+```
+
+### Comparison with neatdns BPF rules
+
+- `filter = "kernel"` uses neatdns's exact BPF packet-filtering rules via
+  iptables, so its filtering effect is consistent with neatdns. Note that the
+  rules are signature-based and depend on the deployed iptables ruleset.
+- `filter = "user"` does not reuse neatdns's BPF rules; it is a pure
+  userspace protocol filter based on `CD`/`EDNS` echo checks, requiring no
+  privileges and working across platforms. In live tests against 8.8.8.8 it
+  drops forged replies and accepts the genuine answer.
+- `filter = ""` disables anti-pollution filtering.
+- DoT upstreams remain the strongest option because TLS authenticates the
+  transport rather than relying on heuristics.

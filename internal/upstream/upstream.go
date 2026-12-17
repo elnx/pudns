@@ -27,6 +27,9 @@ type Config struct {
 
 // New will create a new upstream
 func New(cfg *Config) (up Upstream, err error) {
+	if err := validateFilter(cfg.Filter); err != nil {
+		return nil, err
+	}
 	switch cfg.Type {
 	case "udp":
 		return NewUDPClient(cfg)
