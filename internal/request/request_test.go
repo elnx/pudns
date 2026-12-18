@@ -109,6 +109,24 @@ func TestRequestNameAndNew(t *testing.T) {
 		t.Errorf("New mixed-case ID() = %q, want %q", got, "www.example.com. A")
 	}
 
+	// NewLower trusts a pre-lowercased name and keeps the same behavior.
+	r = NewLower(mixed, "www.example.com.")
+	if got := r.Name(); got != "www.example.com." {
+		t.Errorf("NewLower Name() = %q, want www.example.com.", got)
+	}
+	if got := r.Type(); got != "A" {
+		t.Errorf("NewLower Type() = %q, want A", got)
+	}
+	if got := r.ID(); got != "www.example.com. A" {
+		t.Errorf("NewLower ID() = %q, want %q", got, "www.example.com. A")
+	}
+
+	// NewLower with an empty name falls back to computing from R.
+	r = NewLower(mixed, "")
+	if got := r.Name(); got != "www.example.com." {
+		t.Errorf("NewLower empty name Name() = %q, want www.example.com.", got)
+	}
+
 	// Empty precomputed name falls back to computing from R.
 	r = New(mixed, "")
 	if got := r.Name(); got != "www.example.com." {

@@ -83,6 +83,14 @@ func New(r *dns.Msg, name string) *Request {
 	return &Request{R: r, name: name}
 }
 
+// NewLower returns a Request wrapping r, trusting name as the already
+// lowercased qname (for example request.KeyOf(r).Name). It skips
+// normalization so callers that already hold a normalized key do not scan the
+// name again. If name is empty, Name computes it from r on first use.
+func NewLower(r *dns.Msg, name string) *Request {
+	return &Request{R: r, name: name}
+}
+
 // Name will return the request's domain name
 func (r *Request) Name() string {
 	if r.name != "" {

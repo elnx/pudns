@@ -16,13 +16,27 @@ import (
 	"github.com/elnx/pudns/internal/upstream"
 )
 
+type boundRule struct {
+	name     string
+	matcher  match.Match
+	upstream upstream.Upstream
+}
+
 // Server is the dns server.
 type Server struct {
 	upsrteams map[string]upstream.Upstream // upstream_name -> upstream
 	matchers  []match.Match
 	rules     map[string]upstream.Upstream // match rules -> upstream
 
-	c *responseCache
+	// boundRules is built by New so the miss path does not map-lookup rule
+	// names for every matcher. A nil slice means a literal Server was
+	// constructed directly; ServeDNS then falls back to matchers/rules.
+	boundRules      []boundRule
+	defaultUpstream upstream.Upstream
+
+	c        *responseCache
+	debug    bool
+	inflight inflightGroup
 }
 
 // New will create a new dns server
@@ -32,8 +46,10 @@ func New(cfg *config.Config) (s *Server, err error) {
 		return nil, fmt.Errorf("cache settings: %w", err)
 	}
 	s = &Server{
-		c: newResponseCache(cacheSettings, time.Minute),
+		c:     newResponseCache(cacheSettings, time.Minute),
+		debug: logging.Enabled(slog.LevelDebug),
 	}
+	s.inflight.init()
 
 	// Setup streams
 	s.upsrteams = make(map[string]upstream.Upstream)
@@ -60,12 +76,22 @@ func New(cfg *config.Config) (s *Server, err error) {
 	for k, v := range cfg.Rules {
 		s.rules[k] = s.upsrteams[v]
 	}
+	s.defaultUpstream = s.rules["default"]
+	s.boundRules = make([]boundRule, len(s.matchers))
+	for i, m := range s.matchers {
+		name := m.Name()
+		s.boundRules[i] = boundRule{
+			name:     name,
+			matcher:  m,
+			upstream: s.rules[name],
+		}
+	}
 	return s, nil
 }
 
 // ServeDNS implements dns.Handler
 func (s *Server) ServeDNS(w dns.ResponseWriter, r *dns.Msg) {
-	debug := logging.Enabled(slog.LevelDebug)
+	debug := s.debug
 	if debug {
 		slog.Debug("query", "question", r.Question)
 	}
@@ -84,50 +110,108 @@ func (s *Server) ServeDNS(w dns.ResponseWriter, r *dns.Msg) {
 		return
 	}
 
-	req := &request.Request{R: r}
+	fk := newFlightKey(r, key)
+	call, leader := s.inflight.join(fk)
+	if !leader {
+		call.wg.Wait()
+		res := call.result
+		if !res.ok {
+			return
+		}
+		if err := writeWireResponse(w, res.wire, r.Id); err != nil {
+			slog.Error("write msg", "err", err)
+			return
+		}
+		if debug {
+			slog.Debug("singleflight hit", "name", key.Name, "qtype", key.Qtype)
+		}
+		return
+	}
+
+	published := false
+	defer func() {
+		if !published {
+			s.inflight.finish(fk, call, inflightResult{})
+		}
+	}()
+
+	req := request.NewLower(r, key.Name)
+	up := s.matchUpstream(req)
+	m, err := up.ServeDNS(req)
+	if err != nil {
+		m = new(dns.Msg)
+		m.SetRcode(r, dns.RcodeServerFailure)
+	}
+	m.Compress = true
+
+	cacheKey, ttl, nxdomain, cacheable := s.classifyForCache(m, key)
+
+	packed, err := packResponse(m)
+	if err != nil {
+		slog.Error("dns response pack failed", "err", err)
+		return
+	}
+
+	_, writeErr := w.Write(packed)
+	if writeErr != nil {
+		slog.Error("dns response write failed", "err", writeErr)
+	} else if cacheable {
+		s.c.setAt(cacheKey, packed, ttl, nxdomain, now)
+	}
+
+	published = true
+	s.inflight.finish(fk, call, inflightResult{wire: packed, ok: true})
+}
+
+// matchUpstream selects the first matching rule's upstream and falls back to
+// the default upstream when no rule matches or that binding is missing.
+func (s *Server) matchUpstream(req *request.Request) upstream.Upstream {
+	if s.boundRules != nil {
+		for i := range s.boundRules {
+			b := &s.boundRules[i]
+			if !b.matcher.IsMatch(req) {
+				continue
+			}
+			if s.debug {
+				slog.Debug("rule matched", "rule", b.name, "upstream", upstreamName(b.upstream))
+			}
+			if b.upstream != nil {
+				return b.upstream
+			}
+			break
+		}
+		if s.debug {
+			slog.Debug("no rules matched", "upstream", upstreamName(s.defaultUpstream))
+		}
+		return s.defaultUpstream
+	}
+
+	// Legacy path for Server literals constructed without New.
 	var up upstream.Upstream
 	for _, m := range s.matchers {
 		if !m.IsMatch(req) {
 			continue
 		}
 		up = s.rules[m.Name()]
-		if debug {
-			ruleName := ""
-			if up != nil {
-				ruleName = up.Name()
-			}
-			slog.Debug("rule matched", "rule", m.Name(), "upstream", ruleName)
+		if s.debug {
+			slog.Debug("rule matched", "rule", m.Name(), "upstream", upstreamName(up))
 		}
 		break
 	}
 	if up == nil {
 		up = s.rules["default"]
-		if debug {
-			slog.Debug("no rules matched", "upstream", up.Name())
+		if s.debug {
+			slog.Debug("no rules matched", "upstream", upstreamName(up))
 		}
 	}
+	return up
+}
 
-	m, err := up.ServeDNS(req)
-	if err != nil {
-		m = new(dns.Msg)
-		m.SetRcode(r, dns.RcodeServerFailure)
+func upstreamName(up upstream.Upstream) string {
+	if up == nil {
+		return ""
 	}
-
-	cacheKey, ttl, nxdomain, cacheable := s.classifyForCache(m, key)
-
-	packed, err := m.Pack()
-	if err != nil {
-		slog.Error("dns response pack failed", "err", err)
-		return
-	}
-	if _, err := w.Write(packed); err != nil {
-		slog.Error("dns response write failed", "err", err)
-		return
-	}
-
-	if cacheable {
-		s.c.setAt(cacheKey, packed, ttl, nxdomain, now)
-	}
+	return up.Name()
 }
 
 // classifyForCache applies the cache TTL policy and caps returned TTLs.
@@ -261,18 +345,51 @@ var wireBufPool = sync.Pool{
 	},
 }
 
-func writeCachedResponse(w dns.ResponseWriter, e cacheEntry, id, qtype uint16, now time.Time) error {
-	wire := e.wire
+func getWireBuf(n int) (buf []byte, bp *[]byte, pooled bool) {
+	bp = wireBufPool.Get().(*[]byte)
+	buf = *bp
+	if cap(buf) < n {
+		wireBufPool.Put(bp)
+		return make([]byte, n), nil, false
+	}
+	return buf[:n], bp, true
+}
+
+func putWireBuf(buf []byte, bp *[]byte, pooled bool) {
+	if !pooled {
+		return
+	}
+	buf = buf[:cap(buf)]
+	*bp = buf
+	wireBufPool.Put(bp)
+}
+
+// packResponse packs m using a pooled scratch buffer and returns an
+// exact-length owned copy. Pack/PackBuffer normally size the backing array for
+// the uncompressed message even when compression shrinks the result; copying
+// to len(packed) keeps cached and in-flight wire storage compact. The copy is
+// also required before the scratch buffer returns to the pool.
+func packResponse(m *dns.Msg) ([]byte, error) {
 	bp := wireBufPool.Get().(*[]byte)
 	buf := *bp
-	pooled := true
-	if cap(buf) < len(wire) {
+	packed, err := m.PackBuffer(buf[:cap(buf)])
+	if err != nil {
+		buf = buf[:cap(buf)]
+		*bp = buf
 		wireBufPool.Put(bp)
-		buf = make([]byte, len(wire))
-		pooled = false
-	} else {
-		buf = buf[:len(wire)]
+		return nil, err
 	}
+	exact := make([]byte, len(packed))
+	copy(exact, packed)
+	buf = buf[:cap(buf)]
+	*bp = buf
+	wireBufPool.Put(bp)
+	return exact, nil
+}
+
+func writeCachedResponse(w dns.ResponseWriter, e cacheEntry, id, qtype uint16, now time.Time) error {
+	wire := e.wire
+	buf, bp, pooled := getWireBuf(len(wire))
 	copy(buf, wire)
 
 	buf[0] = byte(id >> 8)
@@ -305,10 +422,6 @@ func writeCachedResponse(w dns.ResponseWriter, e cacheEntry, id, qtype uint16, n
 	}
 
 	_, err := w.Write(buf)
-	if pooled {
-		buf = buf[:cap(buf)]
-		*bp = buf
-		wireBufPool.Put(bp)
-	}
+	putWireBuf(buf, bp, pooled)
 	return err
 }

@@ -60,3 +60,12 @@ func BenchmarkRequestNameMixedCase(b *testing.B) {
 		benchString = r.Name()
 	}
 }
+
+func BenchmarkRequestNewLower(b *testing.B) {
+	m := benchMsg("www.example.com.")
+	b.ReportAllocs()
+	for b.Loop() {
+		r := NewLower(m, "www.example.com.")
+		benchKey.Name = r.Name()
+	}
+}
