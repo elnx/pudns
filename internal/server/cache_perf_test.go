@@ -291,6 +291,53 @@ func TestCacheCLOCKSecondChance(t *testing.T) {
 	}
 }
 
+func TestCacheClockEvictionScanIsBounded(t *testing.T) {
+	now := time.Unix(7050, 0)
+	total := maxClockScan + 2
+	wires := make([][]byte, total)
+	keys := make([]request.Key, total)
+	for i := range total {
+		wires[i], keys[i] = testCacheWire(t, fmt.Sprintf("bound%03d.example.", i), 60, 1)
+	}
+	entrySize := testCacheEntrySize(t, keys[0], wires[0])
+	for i := 1; i < total; i++ {
+		if got := testCacheEntrySize(t, keys[i], wires[i]); got != entrySize {
+			t.Fatalf("test key %d size = %d, want %d", i, got, entrySize)
+		}
+	}
+
+	c := newResponseCache(config.CacheSettings{
+		MaxTTL:       time.Hour,
+		MaxNCacheTTL: time.Minute,
+		MaxSize:      int64(maxClockScan+1) * entrySize,
+	}, 0)
+	if len(c.shards) != 1 {
+		t.Fatalf("test cache shards = %d, want 1", len(c.shards))
+	}
+	sh := c.shardFor(keys[0])
+	has := func(k request.Key) bool {
+		sh.mu.RLock()
+		defer sh.mu.RUnlock()
+		_, ok := sh.items[k]
+		return ok
+	}
+
+	// Fill the shard to capacity. Every insertion starts with accessed=1, so a
+	// full scan of all entries would give every entry a second chance.
+	for i := range maxClockScan + 1 {
+		c.setAt(keys[i], wires[i], time.Hour, false, now)
+	}
+	c.setAt(keys[maxClockScan+1], wires[maxClockScan+1], time.Hour, false, now)
+
+	if has(keys[maxClockScan]) {
+		t.Fatalf("entry at hand+maxClockScan should be evicted after bounded scan")
+	}
+	if !has(keys[0]) || !has(keys[maxClockScan+1]) {
+		t.Fatalf("bounded scan survivors: oldest=%v newest=%v, want both", has(keys[0]), has(keys[maxClockScan+1]))
+	}
+	validateCacheShards(t, c)
+}
+
 func TestCacheExpiredEntryRemovedOnEviction(t *testing.T) {
 	now := time.Unix(7100, 0)
 	wireA, keyA := testCacheWire(t, "expa.example.", 60, 1)

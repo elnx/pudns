@@ -19,6 +19,7 @@ const (
 	maxCacheShards     = 256
 	minShardBudget     = 256 << 10
 	noQtypeOffset      = ^uint16(0)
+	maxClockScan       = 64
 )
 
 // cacheEntry is an intrusive list node owned by a single cache shard.
@@ -197,11 +198,13 @@ func (sh *cacheShard) removeLocked(e *cacheEntry) {
 // evictLocked applies CLOCK/second-chance eviction from the hand, which
 // traverses oldest to newest and wraps from head to tail. Expired entries are
 // removed immediately; accessed entries just lose their bit and hand advances
-// without moving them.
+// without moving them. The hand scan is capped so a full shard with many
+// recently accessed entries cannot hold the write lock for an unbounded time.
 func (sh *cacheShard) evictLocked(nowSec int64) {
 	if sh.maxSize <= 0 {
 		return
 	}
+	scanned := 0
 	for sh.curSize > sh.maxSize && sh.tail != nil {
 		e := sh.hand
 		if e == nil {
@@ -212,11 +215,12 @@ func (sh *cacheShard) evictLocked(nowSec int64) {
 			sh.removeLocked(e)
 			continue
 		}
-		if atomic.SwapUint32(&e.accessed, 0) != 0 {
+		if scanned < maxClockScan && atomic.SwapUint32(&e.accessed, 0) != 0 {
 			sh.hand = e.prev
 			if sh.hand == nil {
 				sh.hand = sh.tail
 			}
+			scanned++
 			continue
 		}
 		sh.removeLocked(e)
