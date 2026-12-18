@@ -39,6 +39,17 @@ through the normal server path, logs each step, prints the response, and exits:
 pudns -config /path/to/pudns.hcl -test www.google.com
 ```
 
+## Releases
+
+The repository has a daily GitHub Actions workflow
+(`.github/workflows/daily-release.yml`) that runs at 00:00 Beijing time. It
+fetches the latest `accelerated-domains.china.raw.txt`,
+`apple.china.raw.txt` and `google.china.raw.txt` lists from
+`felixonmars/dnsmasq-china-list`, rebuilds the embedded binaries for Linux,
+macOS and Windows (x64/arm64), and publishes a release tagged with the
+Beijing date, for example `20261218`. When the lists are unchanged, the run
+skips creating a new release.
+
 ## Config
 
 ### Listen addresses
