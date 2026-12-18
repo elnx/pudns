@@ -1,4 +1,4 @@
-listen = "127.0.0.1:55353"
+listen = ["127.0.0.1:55353"]
 
 cache {
   max_ttl        = "1h"
@@ -8,7 +8,7 @@ cache {
 
 upstream "oversea" {
   type   = "udp"
-  addr   = "8.8.8.8:53"
+  addr   = ["8.8.8.8:53", "8.8.4.4:53"]
   filter = "user"
 }
 

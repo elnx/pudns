@@ -35,6 +35,36 @@ pudns -config /path/to/pudns.hcl -test www.google.com
 
 ## Config
 
+### Listen addresses
+
+`listen` accepts a single address or a list of addresses. When omitted it
+defaults to `[::]:53`. Each address gets its own UDP listener; a query can
+arrive on any of them.
+
+```hcl
+# default if omitted
+listen = "[::]:53"
+
+# multiple listeners
+listen = ["[::]:53", "0.0.0.0:53"]
+```
+
+### Upstream failover
+
+`addr` accepts a single address or an ordered list of addresses (the
+`addrs = [...]` alias is also accepted). For a query, each address is tried in
+order; timeout, transport error, `SERVFAIL` and `REFUSED` move on to the next
+address. A single address is retried once, while multiple addresses are each
+tried once before any repeat.
+
+```hcl
+upstream "oversea" {
+  type   = "udp"
+  addr   = ["8.8.8.8:53", "8.8.4.4:53"]
+  filter = "user"
+}
+```
+
 ### Cache
 
 The response cache follows BIND/neatdns semantics and is configurable with

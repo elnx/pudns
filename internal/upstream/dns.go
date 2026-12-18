@@ -9,11 +9,13 @@ import (
 	"github.com/hashicorp/hcl/v2/gohcl"
 	"github.com/miekg/dns"
 
+	"github.com/elnx/pudns/internal/logging"
 	"github.com/elnx/pudns/internal/request"
 )
 
-// defaultAttempts is the number of tries for a UDP upstream query before
-// returning an error (one initial attempt plus one retry).
+// defaultAttempts is the minimum number of tries for a query. A single
+// address is retried once; with multiple addresses all addresses are tried
+// before any address is repeated.
 const defaultAttempts = 2
 
 type client struct {
@@ -24,6 +26,7 @@ type client struct {
 
 	c        *dns.Client
 	stats    *dropCounter
+	addrs    []string
 	attempts int
 }
 
@@ -32,46 +35,103 @@ func (c *client) Name() string {
 	return c.config.Name
 }
 
-// ServeDNS implements upstream.ServeDNS
-func (c *client) ServeDNS(r *request.Request) (m *dns.Msg, err error) {
+func isFailoverResponse(m *dns.Msg) bool {
+	if m == nil {
+		return true
+	}
+	return m.Rcode == dns.RcodeServerFailure || m.Rcode == dns.RcodeRefused
+}
+
+// ServeDNS implements upstream.ServeDNS. Multiple addresses are tried in
+// order; a timeout, transport error, SERVFAIL or REFUSED moves to the next
+// address. With one address the query is retried once by default.
+func (c *client) ServeDNS(r *request.Request) (*dns.Msg, error) {
 	if r.R == nil {
 		return nil, fmt.Errorf("nil dns request")
 	}
 
-	switch c.config.Filter {
-	case FilterNone:
-		m, err = exchangeWithRetry(c.c, r.R, c.config.Addr, c.attempts)
-	case FilterKernel:
-		// Filtering is expected to happen in the kernel via the neatdns
-		// iptables/BPF rules; the query shape matches BIND9's forwarder.
-		q := r.R.Copy()
-		prepareFilteredQuery(q)
-		m, err = exchangeWithRetry(c.c, q, c.config.Addr, c.attempts)
-		if err == nil {
+	query := r.R
+	if c.config.Filter != FilterNone {
+		query = r.R.Copy()
+		prepareFilteredQuery(query)
+	}
+
+	attempts := c.attempts
+	if attempts < 1 {
+		attempts = 1
+	}
+	if len(c.addrs) > attempts {
+		attempts = len(c.addrs)
+	}
+
+	var lastResp *dns.Msg
+	var lastErr error
+
+	for attempt := 0; attempt < attempts; attempt++ {
+		addr := c.addrs[attempt%len(c.addrs)]
+		var m *dns.Msg
+		var err error
+
+		switch c.config.Filter {
+		case FilterNone:
+			m, _, err = c.c.Exchange(query, addr)
+		case FilterKernel:
+			m, _, err = c.c.Exchange(query, addr)
+		case FilterUser:
+			m, _, err = exchangeWithFilter(c.c, query, addr, c.stats)
+		default:
+			err = fmt.Errorf("unexpected filter: %s", c.config.Filter)
+		}
+
+		if err == nil && c.config.Filter != FilterNone {
 			sanitizeFilteredResponse(m, r.R)
 		}
-	case FilterUser:
-		q := r.R.Copy()
-		prepareFilteredQuery(q)
-		m, _, err = exchangeWithFilterRetry(c.c, q, c.config.Addr, c.stats, c.attempts)
-		if err == nil {
-			sanitizeFilteredResponse(m, r.R)
+
+		if err == nil && !isFailoverResponse(m) {
+			return m, nil
 		}
-	default:
-		err = fmt.Errorf("unexpected filter: %s", c.config.Filter)
+
+		if err != nil {
+			lastErr = err
+		} else {
+			lastResp = m
+		}
+
+		if logging.Enabled(slog.LevelDebug) {
+			attrs := []any{
+				"upstream", addr,
+				"attempt", attempt + 1,
+				"max_attempts", attempts,
+			}
+			if err != nil {
+				attrs = append(attrs, "err", err)
+			} else {
+				attrs = append(attrs, "rcode", dns.RcodeToString[m.Rcode])
+			}
+			slog.Debug("upstream attempt failed", attrs...)
+		}
 	}
-	if err != nil {
-		slog.Error("serve dns", "upstream", c.config.Addr, "filter", c.config.Filter, "err", err)
-		return nil, err
+
+	if lastResp != nil {
+		return lastResp, nil
 	}
-	return m, nil
+	if lastErr == nil {
+		lastErr = fmt.Errorf("no upstream addresses")
+	}
+	slog.Error("serve dns", "upstreams", c.addrs, "filter", c.config.Filter, "err", lastErr)
+	return nil, lastErr
 }
 
 // NewTCPClient create a new tcp client.
 func NewTCPClient(cfg *Config) (u Upstream, err error) {
+	addrs, err := cfg.Addresses()
+	if err != nil {
+		return nil, err
+	}
 	c := &client{
 		config:   cfg,
 		stats:    newDropCounter(),
+		addrs:    addrs,
 		c:        &dns.Client{Net: "tcp"},
 		attempts: defaultAttempts,
 	}
@@ -80,9 +140,14 @@ func NewTCPClient(cfg *Config) (u Upstream, err error) {
 
 // NewDoTClient create a new dot client
 func NewDoTClient(cfg *Config) (u Upstream, err error) {
+	addrs, err := cfg.Addresses()
+	if err != nil {
+		return nil, err
+	}
 	c := &client{
 		config:   cfg,
 		stats:    newDropCounter(),
+		addrs:    addrs,
 		attempts: defaultAttempts,
 	}
 
@@ -105,9 +170,14 @@ func NewDoTClient(cfg *Config) (u Upstream, err error) {
 
 // NewUDPClient create a new udp client.
 func NewUDPClient(cfg *Config) (u Upstream, err error) {
+	addrs, err := cfg.Addresses()
+	if err != nil {
+		return nil, err
+	}
 	c := &client{
 		config:   cfg,
 		stats:    newDropCounter(),
+		addrs:    addrs,
 		c:        &dns.Client{Net: "udp"},
 		attempts: defaultAttempts,
 	}

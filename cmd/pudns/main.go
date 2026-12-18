@@ -104,9 +104,52 @@ func main() {
 		os.Exit(1)
 	}
 
-	err = dns.ListenAndServe(cfg.Listen, "udp", s)
+	err = serveUDP(cfg.ListenAddresses(), s)
 	if err != nil {
 		slog.Error("dns server exited", "err", err)
 		os.Exit(1)
 	}
+}
+
+// serveUDP starts one UDP DNS listener per configured address and blocks
+// until any listener exits. If any listener fails to start, all remaining
+// listeners are shut down and the error is returned.
+func serveUDP(addrs []string, handler dns.Handler) error {
+	if len(addrs) == 0 {
+		addrs = []string{"[::]:53"}
+	}
+
+	var servers []*dns.Server
+	errCh := make(chan error, len(addrs)+1)
+	shutdown := func() {
+		for _, srv := range servers {
+			_ = srv.Shutdown()
+		}
+	}
+
+	for _, addr := range addrs {
+		srv := &dns.Server{Addr: addr, Net: "udp", Handler: handler}
+		ready := make(chan struct{})
+		srv.NotifyStartedFunc = func() { close(ready) }
+		servers = append(servers, srv)
+
+		go func(addr string, srv *dns.Server) {
+			err := srv.ListenAndServe()
+			if err == nil {
+				err = fmt.Errorf("server stopped")
+			}
+			errCh <- fmt.Errorf("listen %s: %w", addr, err)
+		}(addr, srv)
+
+		select {
+		case <-ready:
+		case err := <-errCh:
+			shutdown()
+			return err
+		}
+	}
+
+	err := <-errCh
+	shutdown()
+	return err
 }
