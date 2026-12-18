@@ -8,6 +8,7 @@ import (
 	"log/slog"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/miekg/dns"
@@ -39,31 +40,58 @@ const (
 	reasonMissingEDNS      = "missing_edns"
 )
 
+const numDropReasons = 6
+
+// reasonIndex maps a drop reason string to its fixed counter index.
+// Unknown reasons return -1.
+func reasonIndex(reason string) int {
+	switch reason {
+	case reasonMalformedPacket:
+		return 0
+	case reasonIDMismatch:
+		return 1
+	case reasonInvalidResponse:
+		return 2
+	case reasonQuestionMismatch:
+		return 3
+	case reasonCDNotEchoed:
+		return 4
+	case reasonMissingEDNS:
+		return 5
+	default:
+		return -1
+	}
+}
+
 type dropCounter struct {
-	mu       sync.Mutex
-	total    uint64
-	byReason map[string]uint64
+	total   atomic.Uint64
+	reasons [numDropReasons]atomic.Uint64
 }
 
 func newDropCounter() *dropCounter {
-	return &dropCounter{byReason: make(map[string]uint64)}
+	return &dropCounter{}
 }
 
+// record increments total and, when reason is known, its reason counter.
+// Unknown reasons increment only total and report a reason total of 0.
 func (d *dropCounter) record(reason string) (total, reasonTotal uint64) {
-	d.mu.Lock()
-	defer d.mu.Unlock()
-	d.total++
-	d.byReason[reason]++
-	return d.total, d.byReason[reason]
+	total = d.total.Add(1)
+	idx := reasonIndex(reason)
+	if idx < 0 {
+		return total, 0
+	}
+	return total, d.reasons[idx].Add(1)
 }
 
 func (d *dropCounter) count(reason string) uint64 {
 	if d == nil {
 		return 0
 	}
-	d.mu.Lock()
-	defer d.mu.Unlock()
-	return d.byReason[reason]
+	idx := reasonIndex(reason)
+	if idx < 0 {
+		return 0
+	}
+	return d.reasons[idx].Load()
 }
 
 // prepareFilteredQuery makes an upstream query match the shape BIND9 sends

@@ -157,3 +157,52 @@ func TestServeDNSUserFilterTCPReuseAndMalformedFrame(t *testing.T) {
 		t.Fatalf("idle connections = %d, want 1", got)
 	}
 }
+
+func TestDropCounterConcurrent(t *testing.T) {
+	reasons := []string{
+		reasonMalformedPacket,
+		reasonIDMismatch,
+		reasonInvalidResponse,
+		reasonQuestionMismatch,
+		reasonCDNotEchoed,
+		reasonMissingEDNS,
+	}
+	const goroutines = 8
+	const perGoroutine = 1000
+
+	d := newDropCounter()
+	var wg sync.WaitGroup
+	for g := range goroutines {
+		wg.Add(1)
+		go func(g int) {
+			defer wg.Done()
+			for i := range perGoroutine {
+				d.record(reasons[(g+i)%len(reasons)])
+			}
+		}(g)
+	}
+	wg.Wait()
+
+	var sum uint64
+	for _, reason := range reasons {
+		sum += d.count(reason)
+	}
+	if want := uint64(goroutines * perGoroutine); sum != want {
+		t.Fatalf("sum of reason counters = %d, want %d", sum, want)
+	}
+	if got := d.total.Load(); got != sum {
+		t.Fatalf("total = %d, want %d", got, sum)
+	}
+
+	total, reasonTotal := d.record("unknown_reason")
+	if total != sum+1 || reasonTotal != 0 {
+		t.Fatalf("unknown record = (%d, %d), want (%d, 0)", total, reasonTotal, sum+1)
+	}
+	if got := d.count("unknown_reason"); got != 0 {
+		t.Fatalf("unknown count = %d, want 0", got)
+	}
+	var nilCounter *dropCounter
+	if got := nilCounter.count(reasonMalformedPacket); got != 0 {
+		t.Fatalf("nil counter count = %d, want 0", got)
+	}
+}
