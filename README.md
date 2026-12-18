@@ -217,3 +217,11 @@ upstream "oversea" {
 - `filter = ""` disables anti-pollution filtering.
 - DoT upstreams remain the strongest option because TLS authenticates the
   transport rather than relying on heuristics.
+
+## Acknowledgements
+
+- [Xuanwo/atomdns](https://github.com/Xuanwo/atomdns): the original project
+  that pudns is derived from.
+- [ustclug/neatdns](https://github.com/ustclug/neatdns): reference for the
+  China domain split strategy, cache defaults, and anti-pollution packet
+  filtering design.
