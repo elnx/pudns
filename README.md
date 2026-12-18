@@ -76,9 +76,9 @@ The repository has a daily GitHub Actions workflow
 fetches the latest `accelerated-domains.china.raw.txt`,
 `apple.china.raw.txt` and `google.china.raw.txt` lists from
 `felixonmars/dnsmasq-china-list`, rebuilds the embedded binaries for Linux,
-macOS and Windows (x64/arm64), and publishes a release tagged with the
-Beijing date, for example `20261218`. When the lists are unchanged, the run
-skips creating a new release.
+macOS and Windows (x64/arm64), and publishes a release tagged with the latest
+version tag plus the Beijing date, for example `v1.1.0-20261219`. When the
+lists are unchanged, the run skips creating a new release.
 
 ## Config
 
