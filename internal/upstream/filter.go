@@ -2,8 +2,9 @@ package upstream
 
 import (
 	"context"
-	"errors"
+	"encoding/binary"
 	"fmt"
+	"io"
 	"log/slog"
 	"strings"
 	"sync"
@@ -74,6 +75,17 @@ func prepareFilteredQuery(m *dns.Msg) {
 	m.SetEdns0(dns.DefaultMsgSize, true)
 }
 
+// filteredQueryCopy creates an upstream-only filtered query without deep
+// copying sections that are only read. Question/Answer/Ns are shared
+// read-only; Extra is replaced with a fresh slice so preparing the filtered
+// query can never overwrite the caller's Extra backing array.
+func filteredQueryCopy(m *dns.Msg) *dns.Msg {
+	q := *m
+	q.Extra = nil
+	prepareFilteredQuery(&q)
+	return &q
+}
+
 // sanitizeFilteredResponse prevents upstream-only filter fields from leaking
 // back to clients or into the response cache.
 func sanitizeFilteredResponse(resp, orig *dns.Msg) {
@@ -124,13 +136,91 @@ func filterDropReason(resp, query *dns.Msg) string {
 	return ""
 }
 
-func exchangeWithFilter(c *dns.Client, m *dns.Msg, a string, stats *dropCounter) (*dns.Msg, time.Duration, error) {
-	co, err := c.Dial(a)
-	if err != nil {
-		return nil, 0, err
-	}
-	defer co.Close()
+const (
+	filterReadBufSize = dns.DefaultMsgSize
+	filterHeaderSize  = 12
+)
 
+type filterBuf struct {
+	b []byte
+}
+
+var filterBufPool = sync.Pool{
+	New: func() any {
+		return &filterBuf{b: make([]byte, filterReadBufSize)}
+	},
+}
+
+func acquireFilterBuf(size int) *filterBuf {
+	if size <= filterReadBufSize {
+		return filterBufPool.Get().(*filterBuf)
+	}
+	return &filterBuf{b: make([]byte, size)}
+}
+
+func releaseFilterBuf(fb *filterBuf) {
+	if cap(fb.b) != filterReadBufSize {
+		return
+	}
+	fb.b = fb.b[:filterReadBufSize]
+	filterBufPool.Put(fb)
+}
+
+// readFilterPacket reads and unpacks one DNS message using a pooled buffer.
+// The buffer is always returned only after Unpack has completed. A short
+// packet reports malformed=true with unpackErr=nil, matching miekg/dns's
+// ErrShortRead handling; a full packet that fails Unpack reports unpackErr.
+func readFilterPacket(co *dns.Conn, udp bool, udpSize uint16) (msg *dns.Msg, n int, malformed bool, unpackErr, err error) {
+	if udp {
+		size := int(udpSize)
+		if size < dns.MinMsgSize {
+			size = dns.MinMsgSize
+		}
+		fb := acquireFilterBuf(size)
+		read, rerr := co.Read(fb.b[:size])
+		if rerr != nil {
+			releaseFilterBuf(fb)
+			return nil, 0, false, nil, rerr
+		}
+		n = read
+		if n < filterHeaderSize {
+			releaseFilterBuf(fb)
+			return nil, n, true, nil, nil
+		}
+		msg = new(dns.Msg)
+		uerr := msg.Unpack(fb.b[:n])
+		releaseFilterBuf(fb)
+		if uerr != nil {
+			return nil, n, true, uerr, nil
+		}
+		return msg, n, false, nil, nil
+	}
+
+	var lenBuf [2]byte
+	if _, rerr := io.ReadFull(co.Conn, lenBuf[:]); rerr != nil {
+		return nil, 0, false, nil, rerr
+	}
+	length := int(binary.BigEndian.Uint16(lenBuf[:]))
+	fb := acquireFilterBuf(length)
+	if _, rerr := io.ReadFull(co.Conn, fb.b[:length]); rerr != nil {
+		releaseFilterBuf(fb)
+		return nil, 0, false, nil, rerr
+	}
+	n = length
+	if n < filterHeaderSize {
+		releaseFilterBuf(fb)
+		return nil, n, true, nil, nil
+	}
+	msg = new(dns.Msg)
+	uerr := msg.Unpack(fb.b[:n])
+	releaseFilterBuf(fb)
+	if uerr != nil {
+		return nil, n, true, uerr, nil
+	}
+	return msg, n, false, nil, nil
+}
+
+func exchangeWithFilter(c *dns.Client, co *dns.Conn, m *dns.Msg, a string, stats *dropCounter) (*dns.Msg, time.Duration, error) {
 	opt := m.IsEdns0()
 	if opt != nil && opt.UDPSize() >= dns.MinMsgSize {
 		co.UDPSize = opt.UDPSize()
@@ -143,20 +233,23 @@ func exchangeWithFilter(c *dns.Client, m *dns.Msg, a string, stats *dropCounter)
 		writeTimeout, readTimeout = c.Timeout, c.Timeout
 	}
 	if writeTimeout <= 0 {
-		writeTimeout = 2 * time.Second
+		writeTimeout = defaultTimeout
 	}
 	if readTimeout <= 0 {
-		readTimeout = 2 * time.Second
+		readTimeout = defaultTimeout
 	}
 	t := time.Now()
 	co.SetWriteDeadline(t.Add(writeTimeout))
 	co.SetReadDeadline(t.Add(readTimeout))
 	co.TsigSecret, co.TsigProvider = c.TsigSecret, c.TsigProvider
 
-	if err = co.WriteMsg(m); err != nil {
+	debug := logging.Enabled(slog.LevelDebug)
+	trace := logging.Enabled(logging.LevelTrace)
+
+	if err := co.WriteMsg(m); err != nil {
 		return nil, 0, err
 	}
-	if logging.Enabled(slog.LevelDebug) {
+	if debug {
 		slog.Debug("upstream query sent",
 			"upstream", a,
 			"id", m.Id,
@@ -164,42 +257,38 @@ func exchangeWithFilter(c *dns.Client, m *dns.Msg, a string, stats *dropCounter)
 			"edns", opt != nil)
 	}
 
+	udp := !strings.HasPrefix(c.Net, "tcp")
 	for {
-		pkt, err := co.ReadMsgHeader(nil)
-		if errors.Is(err, dns.ErrShortRead) {
-			total, reasonTotal := stats.record(reasonMalformedPacket)
-			if logging.Enabled(slog.LevelDebug) {
-				slog.Debug("drop malformed response",
-					"upstream", a,
-					"reason", reasonMalformedPacket,
-					"total", total,
-					"reason_total", reasonTotal)
-			}
-			continue
-		}
+		r, pktLen, malformed, unpackErr, err := readFilterPacket(co, udp, co.UDPSize)
 		if err != nil {
 			return nil, time.Since(t), err
 		}
-
-		r := new(dns.Msg)
-		if err := r.Unpack(pkt); err != nil {
+		if malformed {
 			total, reasonTotal := stats.record(reasonMalformedPacket)
-			if logging.Enabled(slog.LevelDebug) {
-				slog.Debug("drop malformed response",
-					"upstream", a,
-					"bytes", len(pkt),
-					"err", err,
-					"reason", reasonMalformedPacket,
-					"total", total,
-					"reason_total", reasonTotal)
+			if debug {
+				if unpackErr != nil {
+					slog.Debug("drop malformed response",
+						"upstream", a,
+						"bytes", pktLen,
+						"err", unpackErr,
+						"reason", reasonMalformedPacket,
+						"total", total,
+						"reason_total", reasonTotal)
+				} else {
+					slog.Debug("drop malformed response",
+						"upstream", a,
+						"reason", reasonMalformedPacket,
+						"total", total,
+						"reason_total", reasonTotal)
+				}
 			}
 			continue
 		}
 
-		if logging.Enabled(logging.LevelTrace) {
+		if trace {
 			slog.Log(context.Background(), logging.LevelTrace, "upstream response detail",
 				"upstream", a,
-				"wire_len", len(pkt),
+				"wire_len", pktLen,
 				"id", r.Id,
 				"qr", r.Response,
 				"opcode", r.Opcode,
@@ -215,7 +304,7 @@ func exchangeWithFilter(c *dns.Client, m *dns.Msg, a string, stats *dropCounter)
 				"authority", len(r.Ns),
 				"extra", len(r.Extra))
 		}
-		if logging.Enabled(slog.LevelDebug) {
+		if debug {
 			slog.Debug("upstream response received",
 				"upstream", a,
 				"id", r.Id,
@@ -228,7 +317,7 @@ func exchangeWithFilter(c *dns.Client, m *dns.Msg, a string, stats *dropCounter)
 
 		if reason := filterDropReason(r, m); reason != "" {
 			total, reasonTotal := stats.record(reason)
-			if logging.Enabled(slog.LevelDebug) {
+			if debug {
 				slog.Debug("drop suspicious response",
 					"upstream", a,
 					"id", r.Id,
@@ -239,7 +328,7 @@ func exchangeWithFilter(c *dns.Client, m *dns.Msg, a string, stats *dropCounter)
 			continue
 		}
 
-		if logging.Enabled(slog.LevelDebug) {
+		if debug {
 			slog.Debug("upstream response accepted",
 				"upstream", a,
 				"id", r.Id,

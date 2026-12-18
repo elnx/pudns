@@ -1,9 +1,11 @@
 package upstream
 
 import (
+	"context"
 	"crypto/tls"
 	"fmt"
 	"log/slog"
+	"time"
 
 	"github.com/hashicorp/hcl/v2"
 	"github.com/hashicorp/hcl/v2/gohcl"
@@ -24,15 +26,29 @@ type client struct {
 	// DoT related config
 	TLSServerName string `hcl:"tls_server_name,optional"`
 
-	c        *dns.Client
-	stats    *dropCounter
-	addrs    []string
-	attempts int
+	c          *dns.Client
+	stats      *dropCounter
+	addrs      []string
+	attempts   int
+	hedgeDelay time.Duration
+	pools      []*connPool
+	health     *healthTracker
 }
 
 // Name implements upstream.Name
 func (c *client) Name() string {
 	return c.config.Name
+}
+
+// Close closes all idle pooled connections. In-flight requests are not
+// interrupted; their connections are closed when the request finishes.
+func (c *client) Close() error {
+	for _, p := range c.pools {
+		if p != nil {
+			p.closeAll()
+		}
+	}
+	return nil
 }
 
 func isFailoverResponse(m *dns.Msg) bool {
@@ -42,20 +58,7 @@ func isFailoverResponse(m *dns.Msg) bool {
 	return m.Rcode == dns.RcodeServerFailure || m.Rcode == dns.RcodeRefused
 }
 
-// ServeDNS implements upstream.ServeDNS. Multiple addresses are tried in
-// order; a timeout, transport error, SERVFAIL or REFUSED moves to the next
-// address. With one address the query is retried once by default.
-func (c *client) ServeDNS(r *request.Request) (*dns.Msg, error) {
-	if r.R == nil {
-		return nil, fmt.Errorf("nil dns request")
-	}
-
-	query := r.R
-	if c.config.Filter != FilterNone {
-		query = r.R.Copy()
-		prepareFilteredQuery(query)
-	}
-
+func attemptCount(c *client) int {
 	attempts := c.attempts
 	if attempts < 1 {
 		attempts = 1
@@ -63,33 +66,54 @@ func (c *client) ServeDNS(r *request.Request) (*dns.Msg, error) {
 	if len(c.addrs) > attempts {
 		attempts = len(c.addrs)
 	}
+	return attempts
+}
 
+// ServeDNS implements upstream.ServeDNS. Multiple addresses are tried in
+// order; a timeout, transport error, SERVFAIL or REFUSED moves to the next
+// address. With one address the query is retried once by default. Healthy
+// addresses keep configured order; failed addresses are temporarily moved
+// behind healthy ones. When hedge_delay is configured, secondary addresses are
+// started after the delay while an earlier attempt is still pending.
+func (c *client) ServeDNS(r *request.Request) (*dns.Msg, error) {
+	if r.R == nil {
+		return nil, fmt.Errorf("nil dns request")
+	}
+
+	query := r.R
+	if c.config.Filter != FilterNone {
+		query = filteredQueryCopy(r.R)
+	}
+
+	attempts := attemptCount(c)
+	var orderBuf [8]int
+	order := c.health.orderInto(orderBuf[:])
+	if len(order) == 0 {
+		return nil, fmt.Errorf("no upstream addresses")
+	}
+
+	if c.hedgeDelay > 0 && attempts > 1 && len(order) > 1 {
+		return c.serveHedged(r, query, attempts, order)
+	}
+
+	debug := logging.Enabled(slog.LevelDebug)
 	var lastResp *dns.Msg
 	var lastErr error
 
-	for attempt := 0; attempt < attempts; attempt++ {
-		addr := c.addrs[attempt%len(c.addrs)]
-		var m *dns.Msg
-		var err error
+	for attempt := range attempts {
+		idx := order[attempt%len(order)]
+		addr := c.addrs[idx]
 
-		switch c.config.Filter {
-		case FilterNone:
-			m, _, err = c.c.Exchange(query, addr)
-		case FilterKernel:
-			m, _, err = c.c.Exchange(query, addr)
-		case FilterUser:
-			m, _, err = exchangeWithFilter(c.c, query, addr, c.stats)
-		default:
-			err = fmt.Errorf("unexpected filter: %s", c.config.Filter)
-		}
-
+		m, rtt, err := c.exchange(idx, addr, query)
 		if err == nil && c.config.Filter != FilterNone {
 			sanitizeFilteredResponse(m, r.R)
 		}
 
 		if err == nil && !isFailoverResponse(m) {
+			c.health.recordSuccess(idx, rtt)
 			return m, nil
 		}
+		c.health.recordFailure(idx)
 
 		if err != nil {
 			lastErr = err
@@ -97,7 +121,7 @@ func (c *client) ServeDNS(r *request.Request) (*dns.Msg, error) {
 			lastResp = m
 		}
 
-		if logging.Enabled(slog.LevelDebug) {
+		if debug {
 			attrs := []any{
 				"upstream", addr,
 				"attempt", attempt + 1,
@@ -105,7 +129,7 @@ func (c *client) ServeDNS(r *request.Request) (*dns.Msg, error) {
 			}
 			if err != nil {
 				attrs = append(attrs, "err", err)
-			} else {
+			} else if m != nil {
 				attrs = append(attrs, "rcode", dns.RcodeToString[m.Rcode])
 			}
 			slog.Debug("upstream attempt failed", attrs...)
@@ -122,25 +146,91 @@ func (c *client) ServeDNS(r *request.Request) (*dns.Msg, error) {
 	return nil, lastErr
 }
 
+// acquire leases an idle connection for idx or dials a new one. A connection
+// returned by the pool must only be used by the calling goroutine.
+func (c *client) acquire(ctx context.Context, idx int, addr string) (*dns.Conn, error) {
+	if idx >= 0 && idx < len(c.pools) {
+		if co := c.pools[idx].get(); co != nil {
+			return co, nil
+		}
+	}
+	if ctx == nil {
+		return c.c.Dial(addr)
+	}
+	return c.c.DialContext(ctx, addr)
+}
+
+func (c *client) exchangeOnConn(co *dns.Conn, addr string, m *dns.Msg) (*dns.Msg, time.Duration, error) {
+	switch c.config.Filter {
+	case FilterNone, FilterKernel:
+		return c.c.ExchangeWithConn(m, co)
+	case FilterUser:
+		return exchangeWithFilter(c.c, co, m, addr, c.stats)
+	default:
+		return nil, 0, fmt.Errorf("unexpected filter: %s", c.config.Filter)
+	}
+}
+
+func (c *client) exchange(idx int, addr string, m *dns.Msg) (*dns.Msg, time.Duration, error) {
+	co, err := c.acquire(nil, idx, addr)
+	if err != nil {
+		return nil, 0, err
+	}
+
+	resp, rtt, err := c.exchangeOnConn(co, addr, m)
+	if err != nil {
+		_ = co.Close()
+		return nil, rtt, err
+	}
+	if idx >= 0 && idx < len(c.pools) {
+		c.pools[idx].put(co)
+	} else {
+		_ = co.Close()
+	}
+	return resp, rtt, nil
+}
+
+func newClient(cfg *Config, addrs []string, dc *dns.Client, timeout, hedge time.Duration) *client {
+	if dc.Net == "" {
+		dc.Net = "udp"
+	}
+	dc.Timeout = timeout
+	c := &client{
+		config:     cfg,
+		c:          dc,
+		stats:      newDropCounter(),
+		addrs:      addrs,
+		attempts:   defaultAttempts,
+		hedgeDelay: hedge,
+		health:     newHealthTracker(len(addrs)),
+		pools:      make([]*connPool, len(addrs)),
+	}
+	for i := range c.pools {
+		c.pools[i] = newConnPool(maxIdleConnsPerAddr)
+	}
+	return c
+}
+
 // NewTCPClient create a new tcp client.
 func NewTCPClient(cfg *Config) (u Upstream, err error) {
 	addrs, err := cfg.Addresses()
 	if err != nil {
 		return nil, err
 	}
-	c := &client{
-		config:   cfg,
-		stats:    newDropCounter(),
-		addrs:    addrs,
-		c:        &dns.Client{Net: "tcp"},
-		attempts: defaultAttempts,
+	timeout, hedge, err := cfg.resolveTiming()
+	if err != nil {
+		return nil, err
 	}
-	return c, nil
+	return newClient(cfg, addrs, &dns.Client{Net: "tcp"}, timeout, hedge), nil
 }
 
 // NewDoTClient create a new dot client
 func NewDoTClient(cfg *Config) (u Upstream, err error) {
 	addrs, err := cfg.Addresses()
+	if err != nil {
+		return nil, err
+	}
+	timeout, hedge, err := cfg.resolveTiming()
 	if err != nil {
 		return nil, err
 	}
@@ -159,11 +249,20 @@ func NewDoTClient(cfg *Config) (u Upstream, err error) {
 		}
 	}
 
-	c.c = &dns.Client{
+	dc := &dns.Client{
 		Net: "tcp-tls",
 		TLSConfig: &tls.Config{
-			ServerName: c.TLSServerName,
+			ServerName:         c.TLSServerName,
+			ClientSessionCache: tls.NewLRUClientSessionCache(32),
 		},
+	}
+	dc.Timeout = timeout
+	c.c = dc
+	c.hedgeDelay = hedge
+	c.health = newHealthTracker(len(addrs))
+	c.pools = make([]*connPool, len(addrs))
+	for i := range c.pools {
+		c.pools[i] = newConnPool(maxIdleConnsPerAddr)
 	}
 	return c, nil
 }
@@ -174,12 +273,9 @@ func NewUDPClient(cfg *Config) (u Upstream, err error) {
 	if err != nil {
 		return nil, err
 	}
-	c := &client{
-		config:   cfg,
-		stats:    newDropCounter(),
-		addrs:    addrs,
-		c:        &dns.Client{Net: "udp"},
-		attempts: defaultAttempts,
+	timeout, hedge, err := cfg.resolveTiming()
+	if err != nil {
+		return nil, err
 	}
-	return c, nil
+	return newClient(cfg, addrs, &dns.Client{Net: "udp"}, timeout, hedge), nil
 }
