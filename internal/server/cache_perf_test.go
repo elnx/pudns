@@ -291,6 +291,70 @@ func TestCacheCLOCKSecondChance(t *testing.T) {
 	}
 }
 
+func TestCacheExpiredEntryRemovedOnEviction(t *testing.T) {
+	now := time.Unix(7100, 0)
+	wireA, keyA := testCacheWire(t, "expa.example.", 60, 1)
+	wireB, keyB := testCacheWire(t, "expb.example.", 60, 1)
+	wireC, keyC := testCacheWire(t, "expc.example.", 60, 1)
+	wireD, keyD := testCacheWire(t, "expd.example.", 60, 1)
+	entrySize := testCacheEntrySize(t, keyA, wireA)
+	for _, tc := range []struct {
+		key  request.Key
+		wire []byte
+	}{
+		{keyB, wireB},
+		{keyC, wireC},
+		{keyD, wireD},
+	} {
+		if got := testCacheEntrySize(t, tc.key, tc.wire); got != entrySize {
+			t.Fatalf("test keys have unequal sizes: %d vs %d", got, entrySize)
+		}
+	}
+
+	c := newResponseCache(config.CacheSettings{
+		MaxTTL:       time.Hour,
+		MaxNCacheTTL: time.Minute,
+		MaxSize:      2 * entrySize,
+	}, 0)
+	if len(c.shards) != 1 {
+		t.Fatalf("test cache shards = %d, want 1", len(c.shards))
+	}
+	sh := c.shardFor(keyA)
+	has := func(k request.Key) bool {
+		sh.mu.RLock()
+		defer sh.mu.RUnlock()
+		_, ok := sh.items[k]
+		return ok
+	}
+
+	// Fill the shard with two long-lived entries and a short-lived one that is
+	// still valid during the sweep that clears the survivors' accessed bits.
+	c.setAt(keyA, wireA, time.Minute, false, now)
+	c.setAt(keyB, wireB, time.Second, false, now)
+	c.setAt(keyC, wireC, time.Minute, false, now)
+	if has(keyA) || !has(keyB) || !has(keyC) {
+		t.Fatalf("setup survivors: A=%v B=%v C=%v, want false/true/true", has(keyA), has(keyB), has(keyC))
+	}
+
+	// Mark the short-lived entry accessed while it is live. It is now the CLOCK
+	// hand, its bit is set, and the unexpired keyC has its bit clear.
+	if _, ok := c.lookup(keyB, now); !ok {
+		t.Fatal("short-lived entry lookup at insertion second failed")
+	}
+
+	// Once keyB expires, eviction must remove it immediately instead of using
+	// its accessed bit as a second chance and evicting the live keyC.
+	expiredNow := now.Add(2 * time.Second)
+	c.setAt(keyD, wireD, time.Minute, false, expiredNow)
+	if has(keyB) {
+		t.Fatal("expired entry was not removed during setAt eviction")
+	}
+	if !has(keyC) || !has(keyD) {
+		t.Fatalf("unexpired survivors: C=%v D=%v, want both", has(keyC), has(keyD))
+	}
+	validateCacheShards(t, c)
+}
+
 func TestCacheExpiryAndJanitor(t *testing.T) {
 	c := newResponseCache(testCacheSettings(), 0)
 	now := time.Unix(8000, 0)
@@ -407,7 +471,7 @@ func validateCacheShards(t *testing.T, c *responseCache) {
 		sh := &c.shards[i]
 		sh.mu.Lock()
 		if sh.head == nil || sh.tail == nil {
-			if sh.head != nil || sh.tail != nil || len(sh.items) != 0 || sh.curSize != 0 {
+			if sh.head != nil || sh.tail != nil || sh.hand != nil || len(sh.items) != 0 || sh.curSize != 0 {
 				t.Fatalf("shard %d inconsistent empty state", i)
 			}
 			sh.mu.Unlock()
@@ -416,8 +480,12 @@ func validateCacheShards(t *testing.T, c *responseCache) {
 		if sh.head.prev != nil || sh.tail.next != nil {
 			t.Fatalf("shard %d broken list ends", i)
 		}
+		if sh.hand == nil {
+			t.Fatalf("shard %d non-empty list has nil hand", i)
+		}
 		var sum int64
 		count := 0
+		seenHand := false
 		var prev *cacheEntry
 		for e := sh.head; e != nil; e = e.next {
 			if e.prev != prev {
@@ -426,12 +494,21 @@ func validateCacheShards(t *testing.T, c *responseCache) {
 			if sh.items[e.key] != e {
 				t.Fatalf("shard %d map/list mismatch for %q", i, e.key.Name)
 			}
+			if e == sh.hand {
+				seenHand = true
+			}
 			sum += int64(e.size)
 			prev = e
 			count++
 		}
 		if prev != sh.tail {
 			t.Fatalf("shard %d tail mismatch", i)
+		}
+		if !seenHand {
+			t.Fatalf("shard %d hand is not reachable in list", i)
+		}
+		if sh.items[sh.hand.key] != sh.hand {
+			t.Fatalf("shard %d hand is not present in items map", i)
 		}
 		if count != len(sh.items) {
 			t.Fatalf("shard %d list len %d != map len %d", i, count, len(sh.items))

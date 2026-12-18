@@ -42,6 +42,7 @@ type cacheShard struct {
 	items   map[request.Key]*cacheEntry
 	head    *cacheEntry
 	tail    *cacheEntry
+	hand    *cacheEntry
 	curSize int64
 	maxSize int64
 }
@@ -154,6 +155,7 @@ func (sh *cacheShard) insertFrontLocked(e *cacheEntry) {
 		sh.head.prev = e
 	} else {
 		sh.tail = e
+		sh.hand = e
 	}
 	sh.head = e
 	if sh.items == nil {
@@ -164,6 +166,15 @@ func (sh *cacheShard) insertFrontLocked(e *cacheEntry) {
 }
 
 func (sh *cacheShard) removeLocked(e *cacheEntry) {
+	if sh.hand == e {
+		if e.prev != nil {
+			sh.hand = e.prev
+		} else if sh.tail != e {
+			sh.hand = sh.tail
+		} else {
+			sh.hand = nil
+		}
+	}
 	if e.prev != nil {
 		e.prev.next = e.next
 	} else {
@@ -178,44 +189,34 @@ func (sh *cacheShard) removeLocked(e *cacheEntry) {
 	e.next = nil
 	delete(sh.items, e.key)
 	sh.curSize -= int64(e.size)
+	if sh.head == nil {
+		sh.hand = nil
+	}
 }
 
-func (sh *cacheShard) moveToFrontLocked(e *cacheEntry) {
-	if e == sh.head {
-		return
-	}
-	if e.prev != nil {
-		e.prev.next = e.next
-	} else {
-		sh.head = e.next
-	}
-	if e.next != nil {
-		e.next.prev = e.prev
-	} else {
-		sh.tail = e.prev
-	}
-	e.prev = nil
-	e.next = sh.head
-	if sh.head != nil {
-		sh.head.prev = e
-	} else {
-		sh.tail = e
-	}
-	sh.head = e
-}
-
-// evictLocked applies CLOCK/second-chance eviction from the tail. Accessed
-// entries are moved to the front with their bit cleared; each entry is visited
-// at most twice per eviction call because no hits can mark it while the shard
-// write lock is held.
-func (sh *cacheShard) evictLocked() {
+// evictLocked applies CLOCK/second-chance eviction from the hand, which
+// traverses oldest to newest and wraps from head to tail. Expired entries are
+// removed immediately; accessed entries just lose their bit and hand advances
+// without moving them.
+func (sh *cacheShard) evictLocked(nowSec int64) {
 	if sh.maxSize <= 0 {
 		return
 	}
 	for sh.curSize > sh.maxSize && sh.tail != nil {
-		e := sh.tail
+		e := sh.hand
+		if e == nil {
+			e = sh.tail
+			sh.hand = e
+		}
+		if nowSec >= e.expireSec {
+			sh.removeLocked(e)
+			continue
+		}
 		if atomic.SwapUint32(&e.accessed, 0) != 0 {
-			sh.moveToFrontLocked(e)
+			sh.hand = e.prev
+			if sh.hand == nil {
+				sh.hand = sh.tail
+			}
 			continue
 		}
 		sh.removeLocked(e)
@@ -385,7 +386,7 @@ func (c *responseCache) setAt(key request.Key, wire []byte, ttl time.Duration, n
 		sh.removeLocked(old)
 	}
 	sh.insertFrontLocked(e)
-	sh.evictLocked()
+	sh.evictLocked(nowSec)
 	sh.mu.Unlock()
 }
 
