@@ -276,6 +276,6 @@ make net-bench      # 需要 PUDNS_NETWORK_TEST=1，访问 8.8.8.8
 - 防污染 `user` 模式无法检查 IP 头中的 IP ID/DF，也无法在用户态可靠阻止伪造 TCP RST；需要 neatdns 等价效果使用 `kernel` 模式并部署 README 的 iptables/BPF 规则。
 - 多上游是顺序尝试，不是并发竞速/健康检查；地址越多，全部超时时的最坏延迟越高（每次 attempt 可能等待 2 秒默认读超时）。
 - 列表在进程启动时加载并内嵌到二进制；更新列表必须重新构建/重启或部署新 Release。
-- 缓存 `max_size` 是近似统计，淘汰按插入顺序而非严格 LRU；`minimal-responses`、限流、ACL、RPZ、fail2ban、统计接口和信号热重载尚未实现；systemd 中的 `ExecReload` 当前没有对应信号处理逻辑。
+- 缓存 `max_size` 是近似统计，淘汰按插入顺序而非严格 LRU；`minimal-responses`、限流、ACL、RPZ、fail2ban、统计接口和信号热重载尚未实现（配置/列表变更需重启服务）。
 - Go 模块的 `origin` 是 SSH 地址；迁移仓库后若 `git pull` 报找不到 `refs/heads/master`，检查 `git config remote.origin.fetch` 应为 `+refs/heads/*:refs/remotes/origin/*`，不要沿用旧 `Xuanwo/atomdns` 的 master-only refspec。
 - 每日发布 workflow 运行期间可能有人类提交推送到 `main`；推送步骤必须保留 `fetch + rebase + 重试`，否则会出现 `HEAD -> main (fetch first)`。

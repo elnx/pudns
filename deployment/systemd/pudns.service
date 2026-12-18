@@ -4,17 +4,25 @@ Documentation=https://github.com/elnx/pudns
 After=network.target
 
 [Service]
-PermissionsStartOnly=true
 LimitNOFILE=1048576
 LimitNPROC=512
 CapabilityBoundingSet=CAP_NET_BIND_SERVICE
 AmbientCapabilities=CAP_NET_BIND_SERVICE
 NoNewPrivileges=true
 User=pudns
-WorkingDirectory=~
+WorkingDirectory=/var/lib/pudns
 ExecStart=/usr/bin/pudns -config /etc/pudns/pudns.hcl
-ExecReload=/bin/kill -SIGUSR1 $MAINPID
 Restart=on-failure
+RestartSec=2s
+ProtectSystem=strict
+ProtectHome=true
+PrivateTmp=true
+PrivateDevices=true
+ProtectKernelTunables=true
+ProtectKernelModules=true
+ProtectControlGroups=true
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX AF_NETLINK
+LockPersonality=true
 
 [Install]
 WantedBy=multi-user.target

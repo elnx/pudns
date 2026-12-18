@@ -10,9 +10,35 @@ PuDNS's config format could be changed at any time before v1.0.0 released.
 
 ### Archlinux with AUR
 
-```go
+```bash
 yay -S pudns
 ```
+
+### Linux with systemd (manual install)
+
+Build or download a release binary, then install the binary, the systemd
+unit, sysusers/tmpfiles definitions and the default config:
+
+```bash
+make build
+sudo install -Dm755 bin/pudns /usr/bin/pudns
+sudo install -Dm644 deployment/systemd/pudns.service /usr/lib/systemd/system/pudns.service
+sudo install -Dm644 deployment/systemd/pudns-sysusers.conf /usr/lib/sysusers.d/pudns.conf
+sudo install -Dm644 deployment/systemd/pudns-tmpfiles.conf /usr/lib/tmpfiles.d/pudns.conf
+sudo install -Dm644 conf/default.hcl /etc/pudns/pudns.hcl
+sudo systemd-sysusers
+sudo systemd-tmpfiles --create
+sudo systemctl daemon-reload
+sudo systemctl enable --now pudns
+```
+
+The service runs as the unprivileged `pudns` user with only
+`CAP_NET_BIND_SERVICE`, reads `/etc/pudns/pudns.hcl`, and stores its state
+directory at `/var/lib/pudns`. `conf/default.hcl` references the domain lists
+through `embedded:` paths, so the installed config still uses the lists
+embedded in the binary; point `path` at local files to use external lists (see
+`conf/example.hcl`). Runtime reload is not supported: after editing the config
+or replacing the binary, run `systemctl restart pudns`.
 
 ## Usage
 
@@ -23,6 +49,10 @@ pudns [-config /path/to/pudns.hcl] [-v|-vv]
 Without `-config`, pudns uses the embedded `conf/default.hcl` configuration
 (China domain lists embedded as well), so the binary is self-contained and can
 be started without any external files. `-test` also works without `-config`.
+`conf/example.hcl` is a non-embedded example using the local files under
+`conf/`; run it from the repository root with
+`pudns -config conf/example.hcl` (list paths are relative to the working
+directory).
 
 The log level can be configured in HCL with `log_level = "info"` (values:
 `error`, `warn`, `info`, `debug`, `trace`; default `info`). Repeated `-v`
