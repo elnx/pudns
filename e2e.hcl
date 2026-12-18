@@ -1,4 +1,5 @@
-listen = ["127.0.0.1:55353"]
+listen    = ["127.0.0.1:55353"]
+log_level = "info"
 
 cache {
   max_ttl        = "1h"

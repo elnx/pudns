@@ -10,6 +10,7 @@ import (
 	"github.com/hashicorp/hcl/v2/hclsyntax"
 
 	"github.com/elnx/pudns/internal/hclutil"
+	"github.com/elnx/pudns/internal/logging"
 	"github.com/elnx/pudns/internal/match"
 	"github.com/elnx/pudns/internal/upstream"
 )
@@ -20,6 +21,7 @@ const DefaultListen = "[::]:53"
 // Config is the main config for pudns
 type Config struct {
 	ListenExpr hcl.Expression     `hcl:"listen,optional"`
+	LogLevel   string             `hcl:"log_level,optional"`
 	Cache      *CacheConfig       `hcl:"cache,block"`
 	Upstreams  []*upstream.Config `hcl:"upstream,block"`
 	Matches    []*match.Config    `hcl:"match,block"`
@@ -57,6 +59,9 @@ func Parse(src []byte, filename string) (c *Config, err error) {
 
 	if _, err := c.CacheSettings(); err != nil {
 		return nil, fmt.Errorf("config parse: %w", err)
+	}
+	if _, err := logging.ParseLevel(c.LogLevel); err != nil {
+		return nil, fmt.Errorf("config parse: log_level: %w", err)
 	}
 
 	listenAddrs, err := hclutil.DecodeStringOrList(c.ListenExpr)

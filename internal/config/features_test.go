@@ -113,3 +113,27 @@ func TestUpstreamAddressesInvalid(t *testing.T) {
 		}
 	}
 }
+
+func TestLogLevelConfig(t *testing.T) {
+	cases := []struct {
+		src  string
+		want string
+	}{
+		{`rules = {}`, ""},
+		{`log_level = "debug"` + "\n" + `rules = {}`, "debug"},
+		{`log_level = "trace"` + "\n" + `rules = {}`, "trace"},
+		{`log_level = "error"` + "\n" + `rules = {}`, "error"},
+	}
+	for _, tc := range cases {
+		cfg, err := Parse([]byte(tc.src+"\n"), "test.hcl")
+		if err != nil {
+			t.Fatalf("parse %q: %v", tc.src, err)
+		}
+		if cfg.LogLevel != tc.want {
+			t.Errorf("LogLevel = %q, want %q", cfg.LogLevel, tc.want)
+		}
+	}
+	if _, err := Parse([]byte("log_level = \"loud\"\nrules = {}\n"), "test.hcl"); err == nil {
+		t.Fatal("expected error for invalid log_level")
+	}
+}

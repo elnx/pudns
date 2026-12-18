@@ -51,6 +51,17 @@ func expandVerboseFlags(args []string) []string {
 	return out
 }
 
+func resolveLogLevel(configLevel string, verbosity int) (slog.Level, error) {
+	if verbosity > 0 {
+		return logging.LevelForVerbosity(verbosity), nil
+	}
+	return logging.ParseLevel(configLevel)
+}
+
+func newLogger(level slog.Level) *slog.Logger {
+	return slog.New(slog.NewTextHandler(os.Stderr, &slog.HandlerOptions{Level: level}))
+}
+
 func main() {
 	var configPath string
 	var testDomain string
@@ -78,17 +89,28 @@ func main() {
 		os.Exit(1)
 	}
 
-	slog.SetDefault(slog.New(slog.NewTextHandler(os.Stderr, &slog.HandlerOptions{
-		Level: logging.LevelForVerbosity(int(verbosity)),
-	})))
-
-	slog.Info("pudns starting", "version", version)
+	initialLevel := slog.LevelInfo
+	if verbosity > 0 {
+		initialLevel = logging.LevelForVerbosity(int(verbosity))
+	}
+	slog.SetDefault(newLogger(initialLevel))
 
 	cfg, err := config.Load(configPath)
 	if err != nil {
 		slog.Error("config load failed", "err", err)
 		os.Exit(1)
 	}
+
+	level, err := resolveLogLevel(cfg.LogLevel, int(verbosity))
+	if err != nil {
+		slog.Error("invalid log level", "err", err)
+		os.Exit(1)
+	}
+	if level != initialLevel {
+		slog.SetDefault(newLogger(level))
+	}
+
+	slog.Info("pudns starting", "version", version)
 
 	if testDomain != "" {
 		if err := runTest(cfg, testDomain); err != nil {
