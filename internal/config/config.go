@@ -15,6 +15,7 @@ import (
 // Config is the main config for pudns
 type Config struct {
 	Listen    string             `hcl:"listen"`
+	Cache     *CacheConfig       `hcl:"cache,block"`
 	Upstreams []*upstream.Config `hcl:"upstream,block"`
 	Matches   []*match.Config    `hcl:"match,block"`
 	Rules     map[string]string  `hcl:"rules"`
@@ -34,6 +35,10 @@ func Parse(src []byte, filename string) (c *Config, err error) {
 	diags = gohcl.DecodeBody(file.Body, nil, c)
 	if diags.HasErrors() {
 		return nil, fmt.Errorf("config parse: %w", diags)
+	}
+
+	if _, err := c.CacheSettings(); err != nil {
+		return nil, fmt.Errorf("config parse: %w", err)
 	}
 
 	return c, nil

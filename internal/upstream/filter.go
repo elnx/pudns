@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"net"
 	"strings"
 	"sync"
 	"time"
@@ -122,6 +123,37 @@ func filterDropReason(resp, query *dns.Msg) string {
 		return reasonMissingEDNS
 	}
 	return ""
+}
+
+func isTimeoutError(err error) bool {
+	var netErr net.Error
+	return errors.As(err, &netErr) && netErr.Timeout()
+}
+
+// exchangeWithRetry retries a plain UDP exchange after a timeout. UDP DNS is
+// lossy, and a single lost packet should not turn a query into SERVFAIL.
+func exchangeWithRetry(c *dns.Client, q *dns.Msg, a string, attempts int) (*dns.Msg, error) {
+	if attempts < 1 {
+		attempts = 1
+	}
+	var lastErr error
+	for attempt := 0; attempt < attempts; attempt++ {
+		m, _, err := c.Exchange(q, a)
+		if err == nil {
+			return m, nil
+		}
+		lastErr = err
+		if !isTimeoutError(err) || attempt+1 >= attempts {
+			break
+		}
+		if logging.Enabled(slog.LevelDebug) {
+			slog.Debug("upstream timeout, retrying",
+				"upstream", a,
+				"attempt", attempt+1,
+				"max_attempts", attempts)
+		}
+	}
+	return nil, lastErr
 }
 
 func exchangeWithFilter(c *dns.Client, m *dns.Msg, a string, stats *dropCounter) (*dns.Msg, time.Duration, error) {
@@ -248,4 +280,33 @@ func exchangeWithFilter(c *dns.Client, m *dns.Msg, a string, stats *dropCounter)
 		}
 		return r, time.Since(t), nil
 	}
+}
+
+// exchangeWithFilterRetry retries the user-space filtered exchange on UDP
+// timeouts. Each attempt uses the same query (and message ID); late replies
+// from a previous attempt are still validated by the normal filter logic.
+func exchangeWithFilterRetry(c *dns.Client, m *dns.Msg, a string, stats *dropCounter, attempts int) (*dns.Msg, time.Duration, error) {
+	if attempts < 1 {
+		attempts = 1
+	}
+	var lastErr error
+	var total time.Duration
+	for attempt := 0; attempt < attempts; attempt++ {
+		resp, dur, err := exchangeWithFilter(c, m, a, stats)
+		total += dur
+		if err == nil {
+			return resp, total, nil
+		}
+		lastErr = err
+		if !isTimeoutError(err) || attempt+1 >= attempts {
+			break
+		}
+		if logging.Enabled(slog.LevelDebug) {
+			slog.Debug("upstream timeout, retrying",
+				"upstream", a,
+				"attempt", attempt+1,
+				"max_attempts", attempts)
+		}
+	}
+	return nil, total, lastErr
 }

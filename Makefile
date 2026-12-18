@@ -8,7 +8,7 @@ CONF_DIR ?= conf
 CHINA_LIST_REPO ?= https://github.com/felixonmars/dnsmasq-china-list.git
 CHINA_LIST_REF ?= master
 
-.PHONY: all build test vet fmt bench dist linux darwin windows clean tidy conf
+.PHONY: all build test vet fmt bench net-test net-bench dist linux darwin windows clean tidy conf
 
 all: build
 
@@ -23,6 +23,12 @@ test:
 
 bench:
 	go test -run '^$$' -bench . -benchmem ./...
+
+net-test:
+	PUDNS_NETWORK_TEST=1 go test -v -run '^TestNetworkGoogleFilter$$' ./internal/upstream
+
+net-bench:
+	PUDNS_NETWORK_TEST=1 go test -run '^$$' -bench '^BenchmarkNetworkGoogleFilter$$' -benchmem -benchtime=10x ./internal/upstream
 
 vet:
 	go vet ./...

@@ -11,7 +11,9 @@ import (
 type Key struct {
 	Name        string // lowercase qname
 	Qtype       uint16
+	Qclass      uint16
 	HasQuestion bool
+	NXDomain    bool // NXDOMAIN entries match any qtype for the same name/class
 }
 
 // KeyOf builds a cache key directly from a DNS message without allocating a Request.
@@ -20,7 +22,12 @@ func KeyOf(r *dns.Msg) Key {
 		return Key{Name: "."}
 	}
 	q := r.Question[0]
-	return Key{Name: strings.ToLower(q.Name), Qtype: q.Qtype, HasQuestion: true}
+	return Key{Name: strings.ToLower(q.Name), Qtype: q.Qtype, Qclass: q.Qclass, HasQuestion: true}
+}
+
+// AsNXDomain returns the NXDOMAIN cache key for the request name and class.
+func (k Key) AsNXDomain() Key {
+	return Key{Name: k.Name, Qclass: k.Qclass, HasQuestion: k.HasQuestion, NXDomain: true}
 }
 
 // Request contains some connection state and is useful in plugin.

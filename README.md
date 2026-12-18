@@ -35,6 +35,35 @@ pudns -config /path/to/pudns.hcl -test www.google.com
 
 ## Config
 
+### Cache
+
+The response cache follows BIND/neatdns semantics and is configurable with
+optional `cache` block. All fields default to the same values used by neatdns
+(`max-cache-ttl 3600`, `max-ncache-ttl 60`, `max-cache-size 1024m`):
+
+```hcl
+cache {
+  max_ttl        = "1h"    # positive cache upper bound (default 1h / 3600s)
+  max_ncache_ttl = "60s"   # negative cache upper bound (default 60s)
+  max_size       = "1024m" # approximate cache memory limit (default 1024m)
+}
+```
+
+Cache behavior:
+
+- Positive responses: cached for the minimum RR TTL across the response
+  (excluding OPT), capped by `max_ttl`. Returned TTLs are capped by `max_ttl`
+  and decremented on cache hits.
+- Negative responses use RFC 2308: only NXDOMAIN and NODATA responses carrying
+  an Authority SOA are cached. Negative TTL is
+  `min(SOA TTL, SOA MINIMUM, max_ncache_ttl)`; negative responses without SOA
+  are not cached.
+- NXDOMAIN entries match every QTYPE for the same name/class; NODATA entries
+  are QTYPE-specific. Returned negative SOA TTLs are decremented on hits.
+- `max_size` bounds approximate cache memory usage; oldest
+  entries are evicted when exceeded, and expired entries are periodically
+  swept.
+
 ### Forward all dns query to upstream
 
 ```hcl

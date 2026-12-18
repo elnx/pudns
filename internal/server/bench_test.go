@@ -9,6 +9,7 @@ import (
 
 	"github.com/miekg/dns"
 
+	"github.com/elnx/pudns/internal/config"
 	"github.com/elnx/pudns/internal/request"
 	"github.com/elnx/pudns/internal/upstream"
 )
@@ -56,7 +57,7 @@ func newBenchServer() (*Server, *dns.Msg, *dns.Msg) {
 		upsrteams: map[string]upstream.Upstream{"bench": up},
 		matchers:  nil,
 		rules:     map[string]upstream.Upstream{"default": up},
-		c:         newResponseCache(600*time.Second, time.Minute),
+		c:         newResponseCache(config.DefaultCacheSettings(), time.Minute),
 	}
 	return s, q, resp
 }
@@ -67,7 +68,7 @@ func BenchmarkServeDNSCacheHit(b *testing.B) {
 	if err != nil {
 		b.Fatal(err)
 	}
-	s.c.set(request.KeyOf(q), packed, time.Hour)
+	s.c.set(request.KeyOf(q), packed, time.Hour, false)
 	w := benchWriter{}
 
 	b.ReportAllocs()
@@ -96,7 +97,7 @@ func BenchmarkServeDNSCacheHitParallel(b *testing.B) {
 	if err != nil {
 		b.Fatal(err)
 	}
-	s.c.set(request.KeyOf(q), packed, time.Hour)
+	s.c.set(request.KeyOf(q), packed, time.Hour, false)
 
 	b.ReportAllocs()
 	b.ResetTimer()

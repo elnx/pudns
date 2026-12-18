@@ -357,3 +357,71 @@ func TestValidateFilterAtStartup(t *testing.T) {
 		}
 	}
 }
+
+func TestServeDNSUserFilterRetriesOnTimeout(t *testing.T) {
+	srv, err := net.ListenUDP("udp", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer srv.Close()
+
+	q := new(dns.Msg)
+	q.SetQuestion("www.google.com.", dns.TypeA)
+	q.Id = dns.Id()
+
+	done := make(chan error, 1)
+	go func() {
+		buf := make([]byte, 512)
+		// First query is intentionally dropped to simulate a lost UDP packet.
+		if _, _, err := srv.ReadFromUDP(buf); err != nil {
+			done <- err
+			return
+		}
+		n, peer, err := srv.ReadFromUDP(buf)
+		if err != nil {
+			done <- err
+			return
+		}
+		req := new(dns.Msg)
+		if err := req.Unpack(buf[:n]); err != nil {
+			done <- err
+			return
+		}
+		if !req.CheckingDisabled || req.IsEdns0() == nil {
+			done <- fmt.Errorf("retried query missing CD or EDNS")
+			return
+		}
+		reply := replyWithAnswer(req, net.IPv4(142, 251, 152, 119))
+		reply.CheckingDisabled = true
+		reply.SetEdns0(dns.DefaultMsgSize, true)
+		done <- sendMsg(srv, peer, reply)
+	}()
+
+	cfg := &Config{
+		Name:   "oversea",
+		Type:   "udp",
+		Addr:   srv.LocalAddr().String(),
+		Filter: FilterUser,
+	}
+	up, err := NewUDPClient(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	c := up.(*client)
+	c.c.Timeout = 50 * time.Millisecond
+	c.attempts = 2
+
+	m, err := up.ServeDNS(&request.Request{R: q})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := <-done; err != nil {
+		t.Fatal(err)
+	}
+	if len(m.Answer) != 1 {
+		t.Fatalf("expected 1 answer after retry, got %d", len(m.Answer))
+	}
+	if a := m.Answer[0].(*dns.A); !a.A.Equal(net.IPv4(142, 251, 152, 119)) {
+		t.Fatalf("got answer %v", a.A)
+	}
+}

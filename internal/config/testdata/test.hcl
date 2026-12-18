@@ -1,5 +1,11 @@
 listen = "127.0.0.1:5353"
 
+cache {
+  max_ttl        = "1h"
+  max_ncache_ttl = "60s"
+  max_size       = "1024m"
+}
+
 
 upstream "mainland" {
   type = "udp"

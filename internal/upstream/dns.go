@@ -12,14 +12,19 @@ import (
 	"github.com/elnx/pudns/internal/request"
 )
 
+// defaultAttempts is the number of tries for a UDP upstream query before
+// returning an error (one initial attempt plus one retry).
+const defaultAttempts = 2
+
 type client struct {
 	config *Config
 
 	// DoT related config
 	TLSServerName string `hcl:"tls_server_name,optional"`
 
-	c     *dns.Client
-	stats *dropCounter
+	c        *dns.Client
+	stats    *dropCounter
+	attempts int
 }
 
 // Name implements upstream.Name
@@ -35,20 +40,20 @@ func (c *client) ServeDNS(r *request.Request) (m *dns.Msg, err error) {
 
 	switch c.config.Filter {
 	case FilterNone:
-		m, _, err = c.c.Exchange(r.R, c.config.Addr)
+		m, err = exchangeWithRetry(c.c, r.R, c.config.Addr, c.attempts)
 	case FilterKernel:
 		// Filtering is expected to happen in the kernel via the neatdns
 		// iptables/BPF rules; the query shape matches BIND9's forwarder.
 		q := r.R.Copy()
 		prepareFilteredQuery(q)
-		m, _, err = c.c.Exchange(q, c.config.Addr)
+		m, err = exchangeWithRetry(c.c, q, c.config.Addr, c.attempts)
 		if err == nil {
 			sanitizeFilteredResponse(m, r.R)
 		}
 	case FilterUser:
 		q := r.R.Copy()
 		prepareFilteredQuery(q)
-		m, _, err = exchangeWithFilter(c.c, q, c.config.Addr, c.stats)
+		m, _, err = exchangeWithFilterRetry(c.c, q, c.config.Addr, c.stats, c.attempts)
 		if err == nil {
 			sanitizeFilteredResponse(m, r.R)
 		}
@@ -65,9 +70,10 @@ func (c *client) ServeDNS(r *request.Request) (m *dns.Msg, err error) {
 // NewTCPClient create a new tcp client.
 func NewTCPClient(cfg *Config) (u Upstream, err error) {
 	c := &client{
-		config: cfg,
-		stats:  newDropCounter(),
-		c:      &dns.Client{Net: "tcp"},
+		config:   cfg,
+		stats:    newDropCounter(),
+		c:        &dns.Client{Net: "tcp"},
+		attempts: defaultAttempts,
 	}
 	return c, nil
 }
@@ -75,8 +81,9 @@ func NewTCPClient(cfg *Config) (u Upstream, err error) {
 // NewDoTClient create a new dot client
 func NewDoTClient(cfg *Config) (u Upstream, err error) {
 	c := &client{
-		config: cfg,
-		stats:  newDropCounter(),
+		config:   cfg,
+		stats:    newDropCounter(),
+		attempts: defaultAttempts,
 	}
 
 	if cfg.Options != nil {
@@ -99,9 +106,10 @@ func NewDoTClient(cfg *Config) (u Upstream, err error) {
 // NewUDPClient create a new udp client.
 func NewUDPClient(cfg *Config) (u Upstream, err error) {
 	c := &client{
-		config: cfg,
-		stats:  newDropCounter(),
-		c:      &dns.Client{Net: "udp"},
+		config:   cfg,
+		stats:    newDropCounter(),
+		c:        &dns.Client{Net: "udp"},
+		attempts: defaultAttempts,
 	}
 	return c, nil
 }
