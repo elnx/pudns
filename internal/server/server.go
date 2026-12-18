@@ -70,13 +70,11 @@ func (s *Server) ServeDNS(w dns.ResponseWriter, r *dns.Msg) {
 		slog.Debug("query", "question", r.Question)
 	}
 
+	now := s.c.now()
 	key := request.KeyOf(r)
-	entry, ok := s.c.get(key)
-	if !ok && key.HasQuestion {
-		entry, ok = s.c.get(key.AsNXDomain())
-	}
+	entry, ok := s.c.lookup(key, now)
 	if ok {
-		if err := writeCachedResponse(w, entry, r.Id, key.Qtype, s.c.now()); err != nil {
+		if err := writeCachedResponse(w, entry, r.Id, key.Qtype, now); err != nil {
 			slog.Error("write msg", "err", err)
 			return
 		}
@@ -128,7 +126,7 @@ func (s *Server) ServeDNS(w dns.ResponseWriter, r *dns.Msg) {
 	}
 
 	if cacheable {
-		s.c.set(cacheKey, packed, ttl, nxdomain)
+		s.c.setAt(cacheKey, packed, ttl, nxdomain, now)
 	}
 }
 
@@ -279,25 +277,30 @@ func writeCachedResponse(w dns.ResponseWriter, e cacheEntry, id, qtype uint16, n
 
 	buf[0] = byte(id >> 8)
 	buf[1] = byte(id)
-	if e.nxdomain && e.qtypeOffset >= 0 && e.qtypeOffset+2 <= len(buf) {
-		binary.BigEndian.PutUint16(buf[e.qtypeOffset:e.qtypeOffset+2], qtype)
+	if e.nxdomain && e.qtypeOffset != noQtypeOffset {
+		off := int(e.qtypeOffset)
+		if off+2 <= len(buf) {
+			binary.BigEndian.PutUint16(buf[off:off+2], qtype)
+		}
 	}
 
-	if elapsed := now.Sub(e.storedAt); elapsed > 0 {
-		secs := uint32(elapsed / time.Second)
-		if secs > 0 {
-			for _, off := range e.ttlOffsets {
-				if off+4 > len(buf) {
-					continue
-				}
-				cur := binary.BigEndian.Uint32(buf[off : off+4])
-				if cur > secs {
-					cur -= secs
-				} else {
-					cur = 0
-				}
-				binary.BigEndian.PutUint32(buf[off:off+4], cur)
+	if elapsedSec := now.Unix() - e.storedSec; elapsedSec > 0 {
+		secs := uint32(^uint32(0))
+		if elapsedSec <= int64(^uint32(0)) {
+			secs = uint32(elapsedSec)
+		}
+		for _, o := range e.ttlOffsets {
+			off := int(o)
+			if off+4 > len(buf) {
+				continue
 			}
+			cur := binary.BigEndian.Uint32(buf[off : off+4])
+			if cur > secs {
+				cur -= secs
+			} else {
+				cur = 0
+			}
+			binary.BigEndian.PutUint32(buf[off:off+4], cur)
 		}
 	}
 

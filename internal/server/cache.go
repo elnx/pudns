@@ -1,10 +1,11 @@
 package server
 
 import (
-	"container/list"
 	"encoding/binary"
 	"fmt"
+	"math"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/miekg/dns"
@@ -13,40 +14,63 @@ import (
 	"github.com/elnx/pudns/internal/request"
 )
 
-const cacheEntryOverhead = 128
+const (
+	cacheEntryOverhead = 176
+	maxCacheShards     = 256
+	minShardBudget     = 256 << 10
+	noQtypeOffset      = ^uint16(0)
+)
 
+// cacheEntry is an intrusive list node owned by a single cache shard.
+// Times are stored as Unix seconds because DNS TTL resolution is seconds.
 type cacheEntry struct {
+	prev        *cacheEntry
+	next        *cacheEntry
 	key         request.Key
 	wire        []byte
-	storedAt    time.Time
-	expire      time.Time
-	qtypeOffset int
-	ttlOffsets  []int
+	ttlOffsets  []uint16
+	storedSec   int64
+	expireSec   int64
+	size        int32
+	accessed    uint32 // accessed is manipulated atomically
+	qtypeOffset uint16
 	nxdomain    bool
-	size        int64
+}
+
+type cacheShard struct {
+	mu      sync.RWMutex
+	items   map[request.Key]*cacheEntry
+	head    *cacheEntry
+	tail    *cacheEntry
+	curSize int64
+	maxSize int64
 }
 
 type responseCache struct {
-	mu              sync.RWMutex
-	items           map[request.Key]*list.Element
-	lru             *list.List
+	shards          []cacheShard
 	maxTTL          time.Duration
 	maxNCacheTTL    time.Duration
 	maxSize         int64
-	curSize         int64
 	cleanupInterval time.Duration
 	now             func() time.Time
 }
 
 func newResponseCache(settings config.CacheSettings, cleanupInterval time.Duration) *responseCache {
+	shardCount := cacheShardCount(settings.MaxSize)
+	shardBudget := int64(0)
+	if settings.MaxSize > 0 {
+		shardBudget = settings.MaxSize / int64(shardCount)
+	}
 	c := &responseCache{
-		items:           make(map[request.Key]*list.Element, 64),
-		lru:             list.New(),
+		shards:          make([]cacheShard, shardCount),
 		maxTTL:          settings.MaxTTL,
 		maxNCacheTTL:    settings.MaxNCacheTTL,
 		maxSize:         settings.MaxSize,
 		cleanupInterval: cleanupInterval,
 		now:             time.Now,
+	}
+	for i := range c.shards {
+		c.shards[i].maxSize = shardBudget
 	}
 	if cleanupInterval > 0 {
 		go c.janitor()
@@ -54,108 +78,334 @@ func newResponseCache(settings config.CacheSettings, cleanupInterval time.Durati
 	return c
 }
 
+// cacheShardCount picks a power-of-two shard count whose per-shard budget is
+// at least minShardBudget. Tiny max_size budgets stay single-sharded so their
+// exact eviction behavior is preserved.
+func cacheShardCount(maxSize int64) int {
+	if maxSize <= 0 {
+		return maxCacheShards
+	}
+	n := maxSize / minShardBudget
+	if n < 1 {
+		return 1
+	}
+	if n >= maxCacheShards {
+		return maxCacheShards
+	}
+	p := 1
+	for p*2 <= int(n) {
+		p *= 2
+	}
+	return p
+}
+
+func cacheHash(name string, qclass uint16) uint64 {
+	const (
+		offset64 = 14695981039346656037
+		prime64  = 1099511628211
+	)
+	h := uint64(offset64)
+	for i := range len(name) {
+		h ^= uint64(name[i])
+		h *= prime64
+	}
+	h ^= uint64(qclass)
+	h *= prime64
+	h ^= uint64(qclass >> 8)
+	h *= prime64
+	return h
+}
+
+// shardFor hashes Name and Qclass only so exact, NODATA and NXDOMAIN keys for
+// the same name/class always map to the same shard.
+func (c *responseCache) shardFor(key request.Key) *cacheShard {
+	idx := cacheHash(key.Name, key.Qclass) & uint64(len(c.shards)-1)
+	return &c.shards[idx]
+}
+
 func (c *responseCache) janitor() {
 	ticker := time.NewTicker(c.cleanupInterval)
 	defer ticker.Stop()
 	for range ticker.C {
-		now := c.now()
-		c.mu.Lock()
-		for _, el := range c.items {
-			e := el.Value.(*cacheEntry)
-			if !now.Before(e.expire) {
-				c.removeElement(el)
+		c.cleanupExpired(c.now())
+	}
+}
+
+func (c *responseCache) cleanupExpired(now time.Time) {
+	nowSec := now.Unix()
+	for i := range c.shards {
+		sh := &c.shards[i]
+		sh.mu.Lock()
+		for e := sh.tail; e != nil; {
+			prev := e.prev
+			if nowSec >= e.expireSec {
+				sh.removeLocked(e)
 			}
+			e = prev
 		}
-		c.mu.Unlock()
+		sh.mu.Unlock()
 	}
 }
 
-func (c *responseCache) removeElement(el *list.Element) {
-	e := el.Value.(*cacheEntry)
-	c.lru.Remove(el)
-	delete(c.items, e.key)
-	c.curSize -= e.size
+func (sh *cacheShard) insertFrontLocked(e *cacheEntry) {
+	e.prev = nil
+	e.next = sh.head
+	if sh.head != nil {
+		sh.head.prev = e
+	} else {
+		sh.tail = e
+	}
+	sh.head = e
+	if sh.items == nil {
+		sh.items = make(map[request.Key]*cacheEntry)
+	}
+	sh.items[e.key] = e
+	sh.curSize += int64(e.size)
 }
 
+func (sh *cacheShard) removeLocked(e *cacheEntry) {
+	if e.prev != nil {
+		e.prev.next = e.next
+	} else {
+		sh.head = e.next
+	}
+	if e.next != nil {
+		e.next.prev = e.prev
+	} else {
+		sh.tail = e.prev
+	}
+	e.prev = nil
+	e.next = nil
+	delete(sh.items, e.key)
+	sh.curSize -= int64(e.size)
+}
+
+func (sh *cacheShard) moveToFrontLocked(e *cacheEntry) {
+	if e == sh.head {
+		return
+	}
+	if e.prev != nil {
+		e.prev.next = e.next
+	} else {
+		sh.head = e.next
+	}
+	if e.next != nil {
+		e.next.prev = e.prev
+	} else {
+		sh.tail = e.prev
+	}
+	e.prev = nil
+	e.next = sh.head
+	if sh.head != nil {
+		sh.head.prev = e
+	} else {
+		sh.tail = e
+	}
+	sh.head = e
+}
+
+// evictLocked applies CLOCK/second-chance eviction from the tail. Accessed
+// entries are moved to the front with their bit cleared; each entry is visited
+// at most twice per eviction call because no hits can mark it while the shard
+// write lock is held.
+func (sh *cacheShard) evictLocked() {
+	if sh.maxSize <= 0 {
+		return
+	}
+	for sh.curSize > sh.maxSize && sh.tail != nil {
+		e := sh.tail
+		if atomic.SwapUint32(&e.accessed, 0) != 0 {
+			sh.moveToFrontLocked(e)
+			continue
+		}
+		sh.removeLocked(e)
+	}
+}
+
+func markAccessed(e *cacheEntry) {
+	if atomic.LoadUint32(&e.accessed) == 0 {
+		atomic.StoreUint32(&e.accessed, 1)
+	}
+}
+
+func snapshotEntry(e *cacheEntry) cacheEntry {
+	return cacheEntry{
+		key:         e.key,
+		wire:        e.wire,
+		ttlOffsets:  e.ttlOffsets,
+		storedSec:   e.storedSec,
+		expireSec:   e.expireSec,
+		size:        e.size,
+		accessed:    atomic.LoadUint32(&e.accessed),
+		qtypeOffset: e.qtypeOffset,
+		nxdomain:    e.nxdomain,
+	}
+}
+
+// get performs an exact-key lookup using the current time.
 func (c *responseCache) get(key request.Key) (cacheEntry, bool) {
-	now := c.now()
-	c.mu.RLock()
-	el, ok := c.items[key]
-	if !ok {
-		c.mu.RUnlock()
+	return c.getAt(key, c.now())
+}
+
+// getAt performs an exact-key lookup at now.
+func (c *responseCache) getAt(key request.Key, now time.Time) (cacheEntry, bool) {
+	nowSec := now.Unix()
+	sh := c.shardFor(key)
+	sh.mu.RLock()
+	e := sh.items[key]
+	if e == nil {
+		sh.mu.RUnlock()
 		return cacheEntry{}, false
 	}
-	e := el.Value.(*cacheEntry)
-	entry := *e
-	c.mu.RUnlock()
-	if !now.Before(entry.expire) {
-		c.mu.Lock()
-		if cur, ok := c.items[key]; ok && cur == el {
-			c.removeElement(el)
+	if nowSec < e.expireSec {
+		markAccessed(e)
+		entry := snapshotEntry(e)
+		sh.mu.RUnlock()
+		return entry, true
+	}
+	sh.mu.RUnlock()
+	return c.getExactSlow(key, nowSec)
+}
+
+func (c *responseCache) getExactSlow(key request.Key, nowSec int64) (cacheEntry, bool) {
+	sh := c.shardFor(key)
+	sh.mu.Lock()
+	defer sh.mu.Unlock()
+	e := sh.items[key]
+	if e == nil {
+		return cacheEntry{}, false
+	}
+	if nowSec >= e.expireSec {
+		sh.removeLocked(e)
+		return cacheEntry{}, false
+	}
+	markAccessed(e)
+	return snapshotEntry(e), true
+}
+
+// lookup checks the exact key and then its NXDOMAIN key under one shard read
+// lock. Expired entries take a write-lock upgrade path that removes them and
+// re-evaluates both keys.
+func (c *responseCache) lookup(key request.Key, now time.Time) (cacheEntry, bool) {
+	nowSec := now.Unix()
+	sh := c.shardFor(key)
+	sh.mu.RLock()
+	e := sh.items[key]
+	if e == nil && key.HasQuestion && !key.NXDomain {
+		e = sh.items[key.AsNXDomain()]
+	}
+	if e == nil {
+		sh.mu.RUnlock()
+		return cacheEntry{}, false
+	}
+	if nowSec < e.expireSec {
+		markAccessed(e)
+		entry := snapshotEntry(e)
+		sh.mu.RUnlock()
+		return entry, true
+	}
+	sh.mu.RUnlock()
+	return c.lookupSlow(key, nowSec)
+}
+
+func (c *responseCache) lookupSlow(key request.Key, nowSec int64) (cacheEntry, bool) {
+	sh := c.shardFor(key)
+	sh.mu.Lock()
+	defer sh.mu.Unlock()
+
+	e := sh.items[key]
+	if e != nil && nowSec >= e.expireSec {
+		sh.removeLocked(e)
+		e = nil
+	}
+	if e == nil && key.HasQuestion && !key.NXDomain {
+		nx := sh.items[key.AsNXDomain()]
+		if nx != nil && nowSec >= nx.expireSec {
+			sh.removeLocked(nx)
+			nx = nil
 		}
-		c.mu.Unlock()
+		e = nx
+	}
+	if e == nil {
 		return cacheEntry{}, false
 	}
-	return entry, true
+	markAccessed(e)
+	return snapshotEntry(e), true
 }
 
 func (c *responseCache) set(key request.Key, wire []byte, ttl time.Duration, nxdomain bool) {
+	c.setAt(key, wire, ttl, nxdomain, c.now())
+}
+
+func (c *responseCache) setAt(key request.Key, wire []byte, ttl time.Duration, nxdomain bool, now time.Time) {
 	if ttl <= 0 || len(wire) == 0 {
 		return
 	}
-
 	qtypeOffset, ttlOffsets, err := scanWire(wire)
 	if err != nil {
 		return
 	}
 
-	size := int64(len(wire) + len(key.Name) + len(ttlOffsets)*8 + cacheEntryOverhead)
+	size := int64(len(wire) + len(key.Name) + len(ttlOffsets)*2 + cacheEntryOverhead)
 	if c.maxSize > 0 && size > c.maxSize {
 		return
 	}
+	if size > math.MaxInt32 {
+		return
+	}
 
-	now := c.now()
+	ttlSec := int64(ttl / time.Second)
+	if ttl%time.Second != 0 {
+		ttlSec++
+	}
+	nowSec := now.Unix()
+	qto := noQtypeOffset
+	if qtypeOffset >= 0 {
+		qto = uint16(qtypeOffset)
+	}
 	e := &cacheEntry{
 		key:         key,
 		wire:        wire,
-		storedAt:    now,
-		expire:      now.Add(ttl),
-		qtypeOffset: qtypeOffset,
 		ttlOffsets:  ttlOffsets,
+		storedSec:   nowSec,
+		expireSec:   nowSec + ttlSec,
+		size:        int32(size),
+		accessed:    1,
+		qtypeOffset: qto,
 		nxdomain:    nxdomain,
-		size:        size,
 	}
 
-	c.mu.Lock()
-	defer c.mu.Unlock()
-
-	if old, ok := c.items[key]; ok {
-		c.removeElement(old)
+	sh := c.shardFor(key)
+	sh.mu.Lock()
+	if sh.maxSize > 0 && int64(e.size) > sh.maxSize {
+		sh.mu.Unlock()
+		return
 	}
-	el := c.lru.PushFront(e)
-	c.items[key] = el
-	c.curSize += size
-
-	if c.maxSize > 0 {
-		for c.curSize > c.maxSize && c.lru.Len() > 0 {
-			c.removeElement(c.lru.Back())
-		}
+	if old := sh.items[key]; old != nil {
+		sh.removeLocked(old)
 	}
+	sh.insertFrontLocked(e)
+	sh.evictLocked()
+	sh.mu.Unlock()
 }
 
 func (c *responseCache) delete(key request.Key) {
-	c.mu.Lock()
-	if el, ok := c.items[key]; ok {
-		c.removeElement(el)
+	sh := c.shardFor(key)
+	sh.mu.Lock()
+	if e := sh.items[key]; e != nil {
+		sh.removeLocked(e)
 	}
-	c.mu.Unlock()
+	sh.mu.Unlock()
 }
 
 // scanWire locates the first question's QTYPE offset and the TTL field
 // offsets of all non-OPT resource records in a packed DNS message.
-func scanWire(pkt []byte) (qtypeOffset int, ttlOffsets []int, err error) {
+func scanWire(pkt []byte) (qtypeOffset int, ttlOffsets []uint16, err error) {
 	if len(pkt) < 12 {
 		return -1, nil, fmt.Errorf("short dns message")
+	}
+	if len(pkt) > math.MaxUint16 {
+		return -1, nil, fmt.Errorf("dns message too large")
 	}
 	qd := int(binary.BigEndian.Uint16(pkt[4:6]))
 	an := int(binary.BigEndian.Uint16(pkt[6:8]))
@@ -201,6 +451,13 @@ func scanWire(pkt []byte) (qtypeOffset int, ttlOffsets []int, err error) {
 	}
 
 	total := an + ns + ar
+	hint := total
+	if remaining := len(pkt) - off; remaining/11 < hint {
+		hint = remaining / 11
+	}
+	if hint > 0 {
+		ttlOffsets = make([]uint16, 0, hint)
+	}
 	for range total {
 		off, err = skipName(off)
 		if err != nil {
@@ -211,7 +468,7 @@ func scanWire(pkt []byte) (qtypeOffset int, ttlOffsets []int, err error) {
 		}
 		rrtype := binary.BigEndian.Uint16(pkt[off : off+2])
 		if rrtype != dns.TypeOPT {
-			ttlOffsets = append(ttlOffsets, off+4)
+			ttlOffsets = append(ttlOffsets, uint16(off+4))
 		}
 		rdlen := int(binary.BigEndian.Uint16(pkt[off+8 : off+10]))
 		off += 10 + rdlen

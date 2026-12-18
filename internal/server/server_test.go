@@ -362,7 +362,7 @@ func TestResponseCacheMaxSizeEviction(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	entrySize := int64(len(wire1) + len(key1.Name) + len(offsets)*8 + cacheEntryOverhead)
+	entrySize := int64(len(wire1) + len(key1.Name) + len(offsets)*2 + cacheEntryOverhead)
 
 	c := newResponseCache(config.CacheSettings{
 		MaxTTL:       time.Hour,
