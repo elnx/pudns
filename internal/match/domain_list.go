@@ -33,8 +33,8 @@ func newDomainList(cfg *Config) (d *domainList, err error) {
 	}
 
 	var file io.ReadCloser
-	if strings.HasPrefix(d.Path, "embedded:") {
-		name := strings.TrimPrefix(d.Path, "embedded:")
+	if after, ok := strings.CutPrefix(d.Path, "embedded:"); ok {
+		name := after
 		file, err = pudns.DefaultAssets.Open(name)
 	} else {
 		file, err = os.Open(d.Path)

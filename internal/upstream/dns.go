@@ -59,13 +59,7 @@ func isFailoverResponse(m *dns.Msg) bool {
 }
 
 func attemptCount(c *client) int {
-	attempts := c.attempts
-	if attempts < 1 {
-		attempts = 1
-	}
-	if len(c.addrs) > attempts {
-		attempts = len(c.addrs)
-	}
+	attempts := max(len(c.addrs), max(c.attempts, 1))
 	return attempts
 }
 

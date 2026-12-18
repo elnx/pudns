@@ -255,13 +255,7 @@ func (s *Server) classifyForCache(m *dns.Msg, queryKey request.Key) (key request
 		return queryKey, 0, false, false
 	}
 
-	negTTL := soa.Hdr.Ttl
-	if soa.Minttl < negTTL {
-		negTTL = soa.Minttl
-	}
-	if maxNCacheSec < negTTL {
-		negTTL = maxNCacheSec
-	}
+	negTTL := min(maxNCacheSec, min(soa.Minttl, soa.Hdr.Ttl))
 	if otherMin, found := rawMinRRTTL(m.Answer, m.Ns, m.Extra); found && otherMin < negTTL {
 		negTTL = otherMin
 	}
@@ -273,10 +267,7 @@ func (s *Server) classifyForCache(m *dns.Msg, queryKey request.Key) (key request
 	if soa.Hdr.Ttl > negTTL {
 		soa.Hdr.Ttl = negTTL
 	}
-	capBound := maxTTLSec
-	if capBound < negTTL {
-		capBound = negTTL
-	}
+	capBound := max(maxTTLSec, negTTL)
 	capRRTTLs(m.Answer, capBound)
 	capRRTTLs(m.Ns, capBound)
 	capRRTTLs(m.Extra, capBound)

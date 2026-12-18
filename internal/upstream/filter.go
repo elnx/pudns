@@ -200,10 +200,7 @@ func releaseFilterBuf(fb *filterBuf) {
 // ErrShortRead handling; a full packet that fails Unpack reports unpackErr.
 func readFilterPacket(co *dns.Conn, udp bool, udpSize uint16) (msg *dns.Msg, n int, malformed bool, unpackErr, err error) {
 	if udp {
-		size := int(udpSize)
-		if size < dns.MinMsgSize {
-			size = dns.MinMsgSize
-		}
+		size := max(int(udpSize), dns.MinMsgSize)
 		fb := acquireFilterBuf(size)
 		read, rerr := co.Read(fb.b[:size])
 		if rerr != nil {
