@@ -3,6 +3,7 @@ package request
 
 import (
 	"strings"
+	"unicode/utf8"
 
 	"github.com/miekg/dns"
 )
@@ -16,13 +17,46 @@ type Key struct {
 	NXDomain    bool // NXDOMAIN entries match any qtype for the same name/class
 }
 
+// lowerName lowercases a DNS name. Lowercase ASCII names are returned
+// without allocating; names containing non-ASCII bytes fall back to
+// strings.ToLower to preserve Unicode behavior.
+func lowerName(s string) string {
+	for i := range len(s) {
+		c := s[i]
+		if c >= utf8.RuneSelf {
+			return strings.ToLower(s)
+		}
+		if c >= 'A' && c <= 'Z' {
+			return lowerNameFromUpper(s, i)
+		}
+	}
+	return s
+}
+
+func lowerNameFromUpper(s string, first int) string {
+	var b strings.Builder
+	b.Grow(len(s))
+	b.WriteString(s[:first])
+	for i := first; i < len(s); i++ {
+		c := s[i]
+		if c >= utf8.RuneSelf {
+			return strings.ToLower(s)
+		}
+		if c >= 'A' && c <= 'Z' {
+			c += 'a' - 'A'
+		}
+		b.WriteByte(c)
+	}
+	return b.String()
+}
+
 // KeyOf builds a cache key directly from a DNS message without allocating a Request.
 func KeyOf(r *dns.Msg) Key {
 	if r == nil || len(r.Question) == 0 {
 		return Key{Name: "."}
 	}
 	q := r.Question[0]
-	return Key{Name: strings.ToLower(q.Name), Qtype: q.Qtype, Qclass: q.Qclass, HasQuestion: true}
+	return Key{Name: lowerName(q.Name), Qtype: q.Qtype, Qclass: q.Qclass, HasQuestion: true}
 }
 
 // AsNXDomain returns the NXDOMAIN cache key for the request name and class.
@@ -36,6 +70,17 @@ type Request struct {
 
 	name string // lowercase qname.
 	id   string
+}
+
+// New returns a Request wrapping r. If name is non-empty it is used as the
+// request's lowercase qname, avoiding recomputing it from r; names are still
+// normalized so mixed-case callers keep the lowercase invariant. If name is
+// empty, Name computes it from r on first use.
+func New(r *dns.Msg, name string) *Request {
+	if name != "" {
+		name = lowerName(name)
+	}
+	return &Request{R: r, name: name}
 }
 
 // Name will return the request's domain name
@@ -52,7 +97,7 @@ func (r *Request) Name() string {
 		return "."
 	}
 
-	r.name = strings.ToLower(r.R.Question[0].Name)
+	r.name = lowerName(r.R.Question[0].Name)
 	return r.name
 }
 
