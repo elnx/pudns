@@ -76,7 +76,7 @@ jobs:
 
       - name: Build release binaries
         if: steps.check.outputs.changed == 'true'
-        run: make dist VERSION=${{ steps.version.outputs.tag }}
+        run: make -j dist VERSION=${{ steps.version.outputs.tag }}
 
       - name: Commit, tag and push
         if: steps.check.outputs.changed == 'true'
