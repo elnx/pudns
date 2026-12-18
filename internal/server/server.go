@@ -152,15 +152,15 @@ func (s *Server) ServeDNS(w dns.ResponseWriter, r *dns.Msg) {
 		return
 	}
 
-	_, writeErr := w.Write(packed)
-	if writeErr != nil {
-		slog.Error("dns response write failed", "err", writeErr)
-	} else if cacheable {
+	if cacheable {
 		s.c.setAt(cacheKey, packed, ttl, nxdomain, now)
 	}
-
 	published = true
 	s.inflight.finish(fk, call, inflightResult{wire: packed, ok: true})
+
+	if _, writeErr := w.Write(packed); writeErr != nil {
+		slog.Error("dns response write failed", "err", writeErr)
+	}
 }
 
 // matchUpstream selects the first matching rule's upstream and falls back to

@@ -88,6 +88,30 @@ func (w *failWriter) TsigStatus() error   { return nil }
 func (w *failWriter) TsigTimersOnly(bool) {}
 func (w *failWriter) Hijack()             {}
 
+// blockingWriter captures a response like captureWriter but blocks in Write
+// until unblocked, after signaling started.
+type blockingWriter struct {
+	captureWriter
+	started chan struct{}
+	unblock chan struct{}
+}
+
+func (w *blockingWriter) Write(b []byte) (int, error) {
+	w.mu.Lock()
+	w.raw = append(w.raw[:0], b...)
+	w.mu.Unlock()
+	if w.started != nil {
+		select {
+		case w.started <- struct{}{}:
+		default:
+		}
+	}
+	if w.unblock != nil {
+		<-w.unblock
+	}
+	return len(b), nil
+}
+
 func testQuery(name string, qtype uint16, id uint16) *dns.Msg {
 	q := new(dns.Msg)
 	q.SetQuestion(name, qtype)
@@ -488,16 +512,100 @@ func TestServeDNSInflightLeaderWriteErrorStillServesWaiters(t *testing.T) {
 			t.Errorf("waiter %d rcode=%d answers=%d", i, got.Rcode, len(got.Answer))
 		}
 	}
-	if _, ok := s.c.lookup(request.KeyOf(queries[0]), time.Now()); ok {
-		t.Fatal("response was cached even though leader write failed")
+	if _, ok := s.c.lookup(request.KeyOf(queries[0]), time.Now()); !ok {
+		t.Fatal("response was not cached even though leader write failed")
 	}
 	assertNoInflight(t, &s.inflight)
 
-	// Existing behavior preserved: a failed write does not populate cache.
+	// A failed leader write no longer prevents a cacheable response from
+	// entering the cache: a subsequent identical query is a cache hit.
 	w := &captureWriter{}
 	s.ServeDNS(w, testQuery("writeerr.example.", dns.TypeA, 4100))
-	if calls := up.calls.Load(); calls != 2 {
-		t.Fatalf("upstream calls after failed-write leader = %d, want 2", calls)
+	if calls := up.calls.Load(); calls != 1 {
+		t.Fatalf("upstream calls after failed-write leader = %d, want 1", calls)
+	}
+	if got := decodeWriter(t, w); got.Id != 4100 || got.Rcode != dns.RcodeSuccess || len(got.Answer) != 1 {
+		t.Fatalf("cached response id=%d rcode=%d answers=%d", got.Id, got.Rcode, len(got.Answer))
+	}
+}
+
+func TestServeDNSInflightLeaderSlowWriteDoesNotBlockWaiters(t *testing.T) {
+	const n = 4
+	up := &gatedUpstream{
+		msg:     testAnswerMsg("slowwrite.example.", 60),
+		started: make(chan struct{}, n),
+		release: make(chan struct{}),
+	}
+	s := newTestServer(up, testCacheSettings(), nil)
+	lw := &blockingWriter{
+		started: make(chan struct{}, 1),
+		unblock: make(chan struct{}),
+	}
+
+	var releaseOnce sync.Once
+	releaseUpstream := func() { releaseOnce.Do(func() { close(up.release) }) }
+	defer releaseUpstream()
+	var unblockOnce sync.Once
+	unblock := func() { unblockOnce.Do(func() { close(lw.unblock) }) }
+	defer unblock()
+
+	queries := make([]*dns.Msg, n)
+	for i := range queries {
+		queries[i] = testQuery("slowwrite.example.", dns.TypeA, uint16(7000+i))
+	}
+	followers := make([]*captureWriter, n-1)
+	for i := range followers {
+		followers[i] = &captureWriter{}
+	}
+
+	leaderDone := make(chan struct{})
+	go func() {
+		defer close(leaderDone)
+		s.ServeDNS(lw, queries[0])
+	}()
+	waitSignal(t, up.started, 1, "leader upstream start")
+
+	var wg sync.WaitGroup
+	for i := 1; i < n; i++ {
+		wg.Add(1)
+		go func(i int) {
+			defer wg.Done()
+			s.ServeDNS(followers[i-1], queries[i])
+		}(i)
+	}
+	fk := newFlightKey(queries[0], request.KeyOf(queries[0]))
+	waitInflightWaiters(t, &s.inflight, fk, n-1)
+	releaseUpstream()
+
+	waitSignal(t, lw.started, 1, "leader write blocked")
+	waitGroup(t, &wg, "followers while leader write is blocked")
+
+	select {
+	case <-leaderDone:
+		t.Fatal("leader ServeDNS completed while its Write was blocked")
+	default:
+	}
+	if calls := up.calls.Load(); calls != 1 {
+		t.Fatalf("upstream calls = %d, want 1", calls)
+	}
+	if _, ok := s.c.lookup(request.KeyOf(queries[0]), time.Now()); !ok {
+		t.Fatal("response was not cached before leader write completed")
+	}
+	for i, w := range followers {
+		got := decodeWriter(t, w)
+		if got.Id != queries[i+1].Id {
+			t.Errorf("follower %d id = %d, want %d", i, got.Id, queries[i+1].Id)
+		}
+		if got.Rcode != dns.RcodeSuccess || len(got.Answer) != 1 {
+			t.Errorf("follower %d rcode=%d answers=%d", i, got.Rcode, len(got.Answer))
+		}
+	}
+	assertNoInflight(t, &s.inflight)
+
+	unblock()
+	waitDone(t, leaderDone, "leader ServeDNS after unblock")
+	if got := decodeWriter(t, &lw.captureWriter); got.Id != queries[0].Id {
+		t.Fatalf("leader id = %d, want %d", got.Id, queries[0].Id)
 	}
 }
 
