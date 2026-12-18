@@ -59,8 +59,8 @@ conf:
 	trap 'rm -rf "$$tmp"' EXIT; \
 	git clone --depth=1 --branch $(CHINA_LIST_REF) $(CHINA_LIST_REPO) "$$tmp/list" && \
 	$(MAKE) -C "$$tmp/list" raw && \
-	cp "$$tmp/list"/*.china.raw.txt $(CONF_DIR)/ && \
-	ls -lh $(CONF_DIR)/*.china.raw.txt
+	cp "$$tmp/list"/accelerated-domains.china.raw.txt "$$tmp/list"/apple.china.raw.txt "$$tmp/list"/google.china.raw.txt $(CONF_DIR)/ && \
+	ls -lh $(CONF_DIR)/accelerated-domains.china.raw.txt $(CONF_DIR)/apple.china.raw.txt $(CONF_DIR)/google.china.raw.txt
 
 clean:
 	rm -rf bin dist

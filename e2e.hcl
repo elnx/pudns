@@ -33,18 +33,9 @@ match "google" {
   path = "conf/google.china.raw.txt"
 }
 
-# bogus-nxdomain.china.raw.txt contains hijacked IPs, not domain names.
-# It is kept here to reflect the four prepared files; matching domain
-# queries against it is a no-op.
-match "bogus" {
-  type = "in_domain_list"
-  path = "conf/bogus-nxdomain.china.raw.txt"
-}
-
 rules = {
   accelerated: "mainland",
   apple:       "mainland",
   google:      "mainland",
-  bogus:       "mainland",
   default:     "oversea"
 }
