@@ -101,9 +101,9 @@
 - 列表在启动时读入内存；更新列表后需要重新编译/重启/重新部署，每日 CI 会自动重建内嵌列表。
 - GitHub Actions（`.github/workflows/daily-release.yml`）：
   - 北京时间每天 00:00 执行（UTC `0 16 * * *`），也支持 `workflow_dispatch` 和 push 到 `main`（workflow 用 `GITHUB_TOKEN` 推送不会再次触发）；
-  - 拉取并校验三个列表，无变化则跳过发布；
-  - 有变化时运行 `go vet`/`go test -race`，`make -j dist VERSION=<tag>`；
-  - 取最新版本 tag（形如 `v1.1.0`，排除带日期后缀的每日 tag），加上北京时间日期生成 tag 和 Release，例如 `v1.1.0-20261219`，上传 6 个二进制并删除旧 Release/tag；
+  - 拉取并校验三个列表：定时/手动触发时列表无变化则跳过；push 到 `main` 时无论列表是否变化都强制重新构建并刷新当日 Release（列表无变化时不创建空提交）；
+  - 需要发布时运行 `go vet`/`go test -race`，`make -j dist VERSION=<tag>`；
+  - 取最新版本 tag（形如 `v1.2.0`，排除带日期后缀的每日 tag），加上北京时间日期生成 tag 和 Release，例如 `v1.2.0-20261219`，上传 6 个二进制并删除旧 Release/tag；
   - 提交和推送前必须 `fetch + rebase`，并带重试：开发过程中曾因为 workflow 运行期间人工推送 README 导致 `HEAD -> main (fetch first)` 非快进失败；不要删掉这个同步逻辑；
   - 版本 tag 可能被同一天重跑覆盖（`git tag -f`），这是预期行为。
 

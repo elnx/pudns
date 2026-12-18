@@ -35,7 +35,7 @@ jobs:
           set -euo pipefail
           base=$(git tag --list 'v*' | sed -nE '/^v[0-9]+(\.[0-9]+)+$/p' | sort -V | tail -n1)
           if [ -z "$base" ]; then
-            echo "::error::no version tag (for example v1.1.0) found; create one first"
+            echo "::error::no version tag (for example v1.2.0) found; create one first"
             exit 1
           fi
           date=$(TZ=Asia/Shanghai date +%Y%m%d)
@@ -65,32 +65,47 @@ jobs:
             fi
           done
 
+          changed=false
           if git diff --quiet -- \
             conf/accelerated-domains.china.raw.txt \
             conf/apple.china.raw.txt \
             conf/google.china.raw.txt; then
-            echo "changed=false" >> "$GITHUB_OUTPUT"
-            echo "Domain lists unchanged; skipping release."
+            echo "Domain lists unchanged."
           else
-            echo "changed=true" >> "$GITHUB_OUTPUT"
+            changed=true
             git diff --stat -- \
               conf/accelerated-domains.china.raw.txt \
               conf/apple.china.raw.txt \
               conf/google.china.raw.txt
           fi
 
+          release=false
+          if [ "$changed" = "true" ]; then
+            release=true
+          elif [ "${GITHUB_EVENT_NAME}" = "push" ]; then
+            # A push to main is an explicit release request: always rebuild
+            # and refresh the versioned release even when the lists match.
+            release=true
+            echo "Domain lists unchanged; forcing release for push event."
+          else
+            echo "Domain lists unchanged; skipping release."
+          fi
+
+          echo "changed=$changed" >> "$GITHUB_OUTPUT"
+          echo "release=$release" >> "$GITHUB_OUTPUT"
+
       - name: Verify Go build and tests
-        if: steps.check.outputs.changed == 'true'
+        if: steps.check.outputs.release == 'true'
         run: |
           go vet ./...
           go test -race ./...
 
       - name: Build release binaries
-        if: steps.check.outputs.changed == 'true'
+        if: steps.check.outputs.release == 'true'
         run: make -j dist VERSION=${{ steps.version.outputs.tag }}
 
       - name: Commit, tag and push
-        if: steps.check.outputs.changed == 'true'
+        if: steps.check.outputs.release == 'true'
         env:
           TAG: ${{ steps.version.outputs.tag }}
         run: |
@@ -100,7 +115,9 @@ jobs:
             conf/accelerated-domains.china.raw.txt \
             conf/apple.china.raw.txt \
             conf/google.china.raw.txt
-          git commit -m "chore: update China domain lists"
+          if ! git diff --cached --quiet; then
+            git commit -m "chore: update China domain lists"
+          fi
           for attempt in 1 2 3; do
             git fetch origin "${GITHUB_REF_NAME}"
             git rebase "origin/${GITHUB_REF_NAME}"
@@ -117,7 +134,7 @@ jobs:
           done
 
       - name: Publish release
-        if: steps.check.outputs.changed == 'true'
+        if: steps.check.outputs.release == 'true'
         env:
           GH_TOKEN: ${{ github.token }}
           TAG: ${{ steps.version.outputs.tag }}
@@ -134,7 +151,7 @@ jobs:
             --generate-notes
 
       - name: Delete old releases
-        if: steps.check.outputs.changed == 'true'
+        if: steps.check.outputs.release == 'true'
         env:
           GH_TOKEN: ${{ github.token }}
           TAG: ${{ steps.version.outputs.tag }}

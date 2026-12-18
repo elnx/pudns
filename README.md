@@ -72,8 +72,9 @@ can also be triggered manually or by pushes to `main`. It fetches the latest
 `apple.china.raw.txt` and `google.china.raw.txt` lists from
 `felixonmars/dnsmasq-china-list`, rebuilds the embedded binaries for Linux,
 macOS and Windows (x64/arm64), and publishes a release tagged with the latest
-version tag plus the Beijing date, for example `v1.1.0-20261219`. When the
-lists are unchanged, the run skips creating a new release.
+version tag plus the Beijing date, for example `v1.2.0-20261219`. Scheduled
+and manual runs skip creating a new release when the lists are unchanged; a
+push to `main` always forces a release refresh, even if the lists match.
 
 ## Config
 

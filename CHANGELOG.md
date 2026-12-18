@@ -5,6 +5,31 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/)
 and this project adheres to [Semantic Versioning](https://semver.org/).
 
+## [v1.2.0] - 2026-12-18
+
+### Added
+
+- Sharded response cache with CLOCK/second-chance approximate LRU eviction
+  and per-shard janitor cleanup
+- Cache-miss singleflight coalescing for concurrent identical queries
+- Bounded connection pooling and TLS session caching for UDP/TCP/DoT
+  upstreams
+- Upstream `timeout` and optional `hedge_delay` configuration, plus passive
+  health tracking with failure cooldown
+- Push-triggered release workflow forcibly refreshes the daily release even
+  when the China domain lists are unchanged
+
+### Changed
+
+- Compact cache entries with intrusive lists, `uint16` TTL offsets, calibrated
+  `max_size` accounting, fast ASCII lowercase keys, and single `time.Now` per
+  request on the cache path
+- Forwarded responses use DNS compression and exact-length cache wire storage
+- `filter = "user"` uses a filtered shallow query copy and pooled receive
+  buffers
+- `Server.New` prebinds matcher-to-upstream rules and captures debug logging
+  at startup
+
 ## [v1.0.0] - 2026-12-18
 
 ### Added
