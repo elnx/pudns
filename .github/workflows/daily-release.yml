@@ -90,9 +90,20 @@ jobs:
             conf/apple.china.raw.txt \
             conf/google.china.raw.txt
           git commit -m "chore: update China domain lists"
-          git tag -f "$TAG"
-          git push origin "HEAD:${GITHUB_REF_NAME}"
-          git push --force origin "$TAG"
+          for attempt in 1 2 3; do
+            git fetch origin "${GITHUB_REF_NAME}"
+            git rebase "origin/${GITHUB_REF_NAME}"
+            git tag -f "$TAG"
+            if git push origin "HEAD:${GITHUB_REF_NAME}"; then
+              git push --force origin "$TAG"
+              exit 0
+            fi
+            if [ "$attempt" -eq 3 ]; then
+              echo "::error::failed to push domain list update after 3 attempts"
+              exit 1
+            fi
+            sleep 5
+          done
 
       - name: Publish release
         if: steps.check.outputs.changed == 'true'
