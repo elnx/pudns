@@ -5,6 +5,9 @@ on:
     # 16:00 UTC = 00:00 Asia/Shanghai, daily
     - cron: '0 16 * * *'
   workflow_dispatch:
+  push:
+    branches:
+      - main
 
 permissions:
   contents: write

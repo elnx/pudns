@@ -8,12 +8,6 @@ PuDNS's config format could be changed at any time before v1.0.0 released.
 
 ## Install
 
-### Archlinux with AUR
-
-```bash
-yay -S pudns
-```
-
 ### Linux with systemd (manual install)
 
 Build or download a release binary, then install the binary, the systemd
@@ -71,9 +65,10 @@ pudns -config /path/to/pudns.hcl -test www.google.com
 
 ## Releases
 
-The repository has a daily GitHub Actions workflow
-(`.github/workflows/daily-release.yml`) that runs at 00:00 Beijing time. It
-fetches the latest `accelerated-domains.china.raw.txt`,
+The repository has a GitHub Actions workflow
+(`.github/workflows/daily-release.yml`) that runs at 00:00 Beijing time, and
+can also be triggered manually or by pushes to `main`. It fetches the latest
+`accelerated-domains.china.raw.txt`,
 `apple.china.raw.txt` and `google.china.raw.txt` lists from
 `felixonmars/dnsmasq-china-list`, rebuilds the embedded binaries for Linux,
 macOS and Windows (x64/arm64), and publishes a release tagged with the latest

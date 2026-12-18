@@ -91,7 +91,7 @@
 - 注意：`google.china.raw.txt` 是 Google 域名加速名单，不是“国内站点/无污染”保证；neatdns 默认只用 accelerated 和 apple 两个列表，所以使用 google 列表后 pudns 行为有意与 neatdns 存在差异。
 - 列表在启动时读入内存；更新列表后需要重新编译/重启/重新部署，每日 CI 会自动重建内嵌列表。
 - GitHub Actions（`.github/workflows/daily-release.yml`）：
-  - 北京时间每天 00:00 执行（UTC `0 16 * * *`），也支持 `workflow_dispatch`；
+  - 北京时间每天 00:00 执行（UTC `0 16 * * *`），也支持 `workflow_dispatch` 和 push 到 `main`（workflow 用 `GITHUB_TOKEN` 推送不会再次触发）；
   - 拉取并校验三个列表，无变化则跳过发布；
   - 有变化时运行 `go vet`/`go test -race`，`make -j dist VERSION=<tag>`；
   - 取最新版本 tag（形如 `v1.1.0`，排除带日期后缀的每日 tag），加上北京时间日期生成 tag 和 Release，例如 `v1.1.0-20261219`，上传 6 个二进制并删除旧 Release/tag；
