@@ -5,6 +5,31 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/)
 and this project adheres to [Semantic Versioning](https://semver.org/).
 
+## [v1.0.0] - 2026-12-18
+
+### Added
+
+- Embedded default config (`conf/default.hcl`) and China domain lists so
+  `pudns` and `pudns -test <domain>` run without external files
+- Configurable cache policy with BIND/neatdns-compatible defaults and
+  RFC 2308 negative caching
+- Anti-pollution user filter (`CD`/`EDNS0`) and kernel BPF/iptables mode
+- Multi-address upstream failover and multiple UDP listen addresses
+- HCL `log_level` with CLI `-v`/`-vv` override
+- CLI `-test` mode and structured `log/slog` logging
+- Makefile build, cross-platform `dist`, `conf`, `bench` and live upstream
+  test targets
+
+### Changed
+
+- Restructured packages under `internal/` and removed `pkg/`
+- Optimized hot paths with wire-format cache and zero-allocation matching
+- Renamed project to `pudns` and standardized Go 1.27 / updated dependencies
+
+### Removed
+
+- Removed unused `bogus-nxdomain` list from the default configuration
+
 ## [v0.2.0] - 2020-04-05
 
 ### Added

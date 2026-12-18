@@ -10,6 +10,7 @@ import (
 
 	"github.com/miekg/dns"
 
+	pudns "github.com/elnx/pudns"
 	"github.com/elnx/pudns/internal/config"
 	"github.com/elnx/pudns/internal/logging"
 	"github.com/elnx/pudns/internal/server"
@@ -62,17 +63,28 @@ func newLogger(level slog.Level) *slog.Logger {
 	return slog.New(slog.NewTextHandler(os.Stderr, &slog.HandlerOptions{Level: level}))
 }
 
+func loadConfig(path string) (*config.Config, error) {
+	if path == "" {
+		content, err := pudns.DefaultConfig()
+		if err != nil {
+			return nil, fmt.Errorf("embedded default config: %w", err)
+		}
+		return config.Parse(content, "conf/default.hcl")
+	}
+	return config.Load(path)
+}
+
 func main() {
 	var configPath string
 	var testDomain string
 	var verbosity verbosityFlag
 
 	fs := flag.NewFlagSet("pudns", flag.ExitOnError)
-	fs.StringVar(&configPath, "config", "", "path to config file")
+	fs.StringVar(&configPath, "config", "", "path to config file (default: embedded conf/default.hcl)")
 	fs.StringVar(&testDomain, "test", "", "resolve a single domain with the config and exit")
 	fs.Var(&verbosity, "v", "increase log verbosity (-v debug, -vv trace)")
 	fs.Usage = func() {
-		fmt.Fprintf(os.Stderr, "Usage: %s -config <path> [-v|-vv] [-test <domain>]\n", os.Args[0])
+		fmt.Fprintf(os.Stderr, "Usage: %s [-config <path>] [-v|-vv] [-test <domain>]\n", os.Args[0])
 		fs.PrintDefaults()
 	}
 
@@ -83,19 +95,13 @@ func main() {
 		fs.Usage()
 		os.Exit(2)
 	}
-	if configPath == "" {
-		fmt.Fprintln(os.Stderr, "error: -config is required")
-		fs.Usage()
-		os.Exit(1)
-	}
-
 	initialLevel := slog.LevelInfo
 	if verbosity > 0 {
 		initialLevel = logging.LevelForVerbosity(int(verbosity))
 	}
 	slog.SetDefault(newLogger(initialLevel))
 
-	cfg, err := config.Load(configPath)
+	cfg, err := loadConfig(configPath)
 	if err != nil {
 		slog.Error("config load failed", "err", err)
 		os.Exit(1)

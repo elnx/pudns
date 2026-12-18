@@ -17,8 +17,12 @@ yay -S pudns
 ## Usage
 
 ```bash
-pudns -config /path/to/pudns.hcl [-v|-vv]
+pudns [-config /path/to/pudns.hcl] [-v|-vv]
 ```
+
+Without `-config`, pudns uses the embedded `conf/default.hcl` configuration
+(China domain lists embedded as well), so the binary is self-contained and can
+be started without any external files. `-test` also works without `-config`.
 
 The log level can be configured in HCL with `log_level = "info"` (values:
 `error`, `warn`, `info`, `debug`, `trace`; default `info`). Repeated `-v`

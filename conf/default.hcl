@@ -1,4 +1,4 @@
-listen    = ["127.0.0.1:55353"]
+listen    = ["[::]:53"]
 log_level = "info"
 
 cache {
@@ -20,17 +20,17 @@ upstream "mainland" {
 
 match "accelerated" {
   type = "in_domain_list"
-  path = "conf/accelerated-domains.china.raw.txt"
+  path = "embedded:conf/accelerated-domains.china.raw.txt"
 }
 
 match "apple" {
   type = "in_domain_list"
-  path = "conf/apple.china.raw.txt"
+  path = "embedded:conf/apple.china.raw.txt"
 }
 
 match "google" {
   type = "in_domain_list"
-  path = "conf/google.china.raw.txt"
+  path = "embedded:conf/google.china.raw.txt"
 }
 
 rules = {

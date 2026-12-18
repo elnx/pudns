@@ -3,6 +3,7 @@ package match
 import (
 	"bufio"
 	"fmt"
+	"io"
 	"os"
 	"strings"
 
@@ -10,6 +11,7 @@ import (
 	"github.com/hashicorp/hcl/v2/gohcl"
 	"github.com/miekg/dns"
 
+	"github.com/elnx/pudns"
 	"github.com/elnx/pudns/internal/request"
 )
 
@@ -30,7 +32,13 @@ func newDomainList(cfg *Config) (d *domainList, err error) {
 		return nil, fmt.Errorf("new domain list: %w", diags)
 	}
 
-	file, err := os.Open(d.Path)
+	var file io.ReadCloser
+	if strings.HasPrefix(d.Path, "embedded:") {
+		name := strings.TrimPrefix(d.Path, "embedded:")
+		file, err = pudns.DefaultAssets.Open(name)
+	} else {
+		file, err = os.Open(d.Path)
+	}
 	if err != nil {
 		return nil, fmt.Errorf("new domain list: %w", err)
 	}
