@@ -101,11 +101,22 @@ tried once before any repeat.
 
 ```hcl
 upstream "oversea" {
-  type   = "udp"
-  addr   = ["8.8.8.8:53", "8.8.4.4:53"]
-  filter = "user"
+  type        = "udp"
+  addr        = ["8.8.8.8:53", "8.8.4.4:53"]
+  filter      = "user"
+  timeout     = "1s"   # optional per-attempt timeout (default 2s)
+  hedge_delay = "50ms" # optional: start next address after delay (default disabled)
 }
 ```
+
+Healthy addresses are tried in configured order. An address that repeatedly
+fails is temporarily moved behind healthy ones and retried after a short
+cooldown. When `hedge_delay` is greater than zero and multiple addresses are
+configured, the next address is started concurrently if the earlier attempt is
+still pending after the delay; the first valid response wins. Hedging can send
+duplicate upstream queries, so it is disabled by default. `timeout` accepts
+Go duration strings such as `"500ms"` or `"2s"` (and plain seconds as a
+string). Upstream connections (UDP, TCP and DoT) are reused via bounded pools.
 
 ### Cache
 
@@ -132,9 +143,12 @@ Cache behavior:
   are not cached.
 - NXDOMAIN entries match every QTYPE for the same name/class; NODATA entries
   are QTYPE-specific. Returned negative SOA TTLs are decremented on hits.
-- `max_size` bounds approximate cache memory usage; oldest
-  entries are evicted when exceeded, and expired entries are periodically
-  swept.
+- `max_size` bounds approximate cache memory usage using calibrated entry
+  accounting; entries are evicted with CLOCK/second-chance approximate LRU
+  when a shard exceeds its budget, and expired entries are lazily removed and
+  periodically swept per shard. Each shard has an equal share of the budget,
+  so skewed workloads may evict from a hot shard before the global total is
+  reached.
 
 ### Forward all dns query to upstream
 

@@ -55,7 +55,12 @@
 ### 2.3 缓存与性能优化
 
 - 先按 pprof 和 benchmark 找热点，主要瓶颈是每查询日志格式化、域名匹配的字符串分配、缓存命中时重复 Pack 和共享 `*dns.Msg` 并发竞态。
-- 引入 typed cache key（`request.Key`），缓存直接保存打包后的 wire bytes；写入时扫描出 QTYPE 和 TTL 字段偏移，命中时用 `sync.Pool` 缓冲复制、原地改 ID/TTL，避免 `Msg.Copy` 和重复 `Pack`；缓存命中路径目标保持 0 alloc（常规 <=4096 字节报文）。
+- 缓存与性能优化：
+  - typed cache key（`request.Key`），缓存保存打包后的 wire bytes；写入时扫描出 QTYPE 和 TTL 字段偏移（紧凑 `[]uint16`），命中时用 `sync.Pool` 缓冲复制、原地改 ID/TTL，避免 `Msg.Copy` 和重复 `Pack`；缓存命中路径目标保持 0 alloc（常规 <=4096 字节报文）。
+  - `responseCache` 按 `Name+Qclass` 分片（最多 256 shard，每个 shard 独立 `RWMutex`、map、侵入式双链表、预算与清理）；正缓存与 NXDOMAIN 在同一 shard 内通过 `lookup(key, now)` 一次加锁查找。
+  - 淘汰使用 CLOCK/second-chance 近似 LRU（命中只原子置 accessed 位，避免写锁），不是严格 LRU；`max_size` 使用校准后的近似占用（含 wire、name、offset、结构体/map 开销），每个 shard 平分预算，负载倾斜时可能提前淘汰。
+  - 时间字段使用 Unix 秒保持紧凑；每请求只在 `Server.ServeDNS` 取一次 `now` 并传给 lookup/set/write，过期清理由后台 janitor 按 shard 执行。
+  - 转发响应打包时启用 DNS 名称压缩（`m.Compress = true`），可缓存 wire 只保存精确长度副本；缓存满时按 shard 做 CLOCK 淘汰，`janitor` 每分钟清理过期项（`cleanup_interval <= 0` 测试中禁用）。
 - 域名列表匹配改为按 `.` 位置切后缀查 map，零分配；移除闭包调用。
 - 所有热路径日志必须用 `logging.Enabled(level)` 守卫，默认 `info` 不应产生日志格式化和反射开销。
 - 之后按 neatdns/BIND 语义补全缓存策略：
@@ -68,6 +73,10 @@
 ### 2.4 可靠性与 CLI
 
 - UDP 明文上游可能偶发超时，增加超时重试；多地址上游按配置顺序故障切换，超时、传输错误、`SERVFAIL`、`REFUSED` 都会尝试下一地址。
+- 上游 UDP/TCP/DoT 连接通过有界空闲连接池复用（每地址最多 16 个空闲连接），DoT 配置 `ClientSessionCache`；超时/错误/被对冲取消的连接立即关闭，不归还池。
+- 上游可配置 `timeout`（默认 2s，也接受纯秒数字符串）和可选 `hedge_delay`（默认关闭）；健康地址保持配置顺序，连续失败达到阈值后短暂降级到健康地址之后，冷却后恢复。
+- `hedge_delay > 0` 且多地址时，若首个地址在延迟内未返回则并发启动下一地址，首个有效非 failover 响应获胜；被取消的尝试会关闭连接并等待退出，注意会放大上游查询量。
+- `filter = "user"` 使用浅拷贝构造带 CD/EDNS0 的查询，接收包缓冲池化并在 `Unpack` 完成后归还；保持丢弃原因、计数与原始请求不被修改。
 - `listen` 支持单个地址或地址列表，默认 `[::]:53`；每个地址一个 UDP listener，任一 listener 启动失败则关闭所有已启动 listener。
 - 日志库统一使用标准库 `log/slog`（不是第三方日志库，也不是旧 `log`）。
 - CLI 参数：
@@ -138,26 +147,30 @@
 ```text
 dns.Server (UDP, 一个或多个 listen 地址)
   └─ Server.ServeDNS
-       ├─ request.KeyOf -> 查正缓存 -> 查 NXDOMAIN 缓存
-       │    └─ 命中: writeCachedResponse（改 ID、必要时改 QTYPE、递减 TTL）
-       ├─ 按配置顺序匹配 match；首个命中规则对应 upstream；否则 rules.default
+       ├─ debug 标志（New 时捕获）、now 取一次、request.KeyOf
+       ├─ cache.lookup（分片内一次加锁查正缓存 + NXDOMAIN）
+       │    └─ 命中: writeCachedResponse（池化缓冲、改 ID、必要时改 QTYPE、递减 TTL）
+       ├─ miss -> inflight singleflight（按 key + 查询标志合并，leader 回源，waiter 复用不可变 wire 并改 ID）
+       ├─ 按预绑定/配置顺序匹配 match；首个命中规则对应 upstream；否则 default
        ├─ upstream.ServeDNS
-       │    ├─ 多地址顺序尝试（超时/错误/SERVFAIL/REFUSED 切换）
-       │    ├─ filter=none/kernel: 普通 dns.Client.Exchange
-       │    └─ filter=user: exchangeWithFilter 循环收包，丢弃可疑包
+       │    ├─ 连接池租借复用；健康地址保持顺序，失败地址短暂降级
+       │    ├─ 可选 hedge_delay 延迟并发对冲
+       │    ├─ filter=none/kernel: dns.Client.ExchangeWithConn
+       │    └─ filter=user: 池化连接 + exchangeWithFilter 循环收包，丢弃可疑包
        ├─ 错误 -> 构造 SERVFAIL 响应
+       ├─ compress + PackBuffer（池化 scratch）-> 复制精确长度 owned wire
        ├─ classifyForCache：校验/cap TTL、决定正/负缓存 key 与 TTL
-       ├─ m.Pack -> w.Write
-       └─ 可缓存则将 wire bytes 写入 responseCache
+       ├─ w.Write(packed)；成功后写缓存
+       └─ 发布 singleflight 结果（不可变 wire）
 ```
 
 关键点：
 
 - `Server` 的 map 字段名存在历史拼写 `upsrteams`，不要依赖该字段名做外部接口；保持行为优先。
-- `Server.ServeDNS` 是并发调用的；共享的 upstream client、cache、dropCounter 必须并发安全。不要修改共享 `*dns.Msg`，需要修改查询时先 `Copy()`。
-- 规则匹配按 `cfg.Matches` 顺序，首个命中即停止；没有命中时使用 `rules["default"]`。
+- `Server.ServeDNS` 是并发调用的；共享的 upstream client、cache、dropCounter、inflight 必须并发安全。不要修改共享 `*dns.Msg`；需要修改查询时使用 `filteredQueryCopy` 或独立副本。
+- 规则匹配按 `cfg.Matches` 顺序，首个命中即停止；没有命中时使用 `rules["default"]`。`Server.New` 预绑定 matcher→upstream；直接构造 `Server` 字面量的测试走 legacy matchers/rules 回退路径。
 - 上游返回 `SERVFAIL`/`REFUSED` 或传输错误时继续故障切换；所有地址都失败时，若有最后一次响应（`SERVFAIL`/`REFUSED`）则返回它，否则返回错误，由 server 转为 `SERVFAIL`。
-- `max_size` 是近似字节统计 + 插入顺序淘汰，不是严格 LRU；过期清理由后台 janitor 每分钟执行。
+- `max_size` 是近似字节统计 + 分片 CLOCK/second-chance 近似 LRU，不是严格全局 LRU；过期清理由后台 janitor 按 shard 每分钟执行。
 
 ## 5. 关键子系统约束
 
@@ -172,7 +185,7 @@ dns.Server (UDP, 一个或多个 listen 地址)
   - `listen`：字符串或字符串列表，默认 `[::]:53`；
   - `log_level`：`error|warn|warning|info|debug|trace`，默认 `info`；
   - `cache` block：可选，字段默认值与 neatdns/BIND 一致；
-  - `upstream` block：`type` 支持 `udp`、`tcp`、`dot`（**尚无 DoH**）；`addr` 接受字符串或列表，`addrs` 为列表别名；`tls_server_name` 仅 DoT 使用；`filter` 可选 `""`、`kernel`、`user`；
+  - `upstream` block：`type` 支持 `udp`、`tcp`、`dot`（**尚无 DoH**）；`addr` 接受字符串或列表，`addrs` 为列表别名；`tls_server_name` 仅 DoT 使用；`filter` 可选 `""`、`kernel`、`user`；`timeout` 可选（默认 2s）；`hedge_delay` 可选（默认 0，关闭延迟对冲）；
   - `match` block：目前只有 `in_domain_list`，`path` 支持普通路径和 `embedded:conf/...`；
   - `rules`：match/upstream 名称映射，必须包含 `default` 才能处理未命中规则的查询。
 - 配置校验尽量在 `config.Parse`、`upstream.New`、`match.New` 等启动阶段完成，不要等到第一次请求才发现非法值。
@@ -189,13 +202,13 @@ dns.Server (UDP, 一个或多个 listen 地址)
 - `upstream.New` 必须校验 `filter`；非法 filter 在启动时返回错误。
 - 故障切换尝试次数：`max(defaultAttempts=2, len(addrs))`；单地址会重试一次，多地址至少每个地址尝试一次。
 - `filter = "user"` 的实现细节：
-  1. 查询必须 `Copy()` 后 `prepareFilteredQuery`：`CD=1`，清空 `Extra`，设置 EDNS0 OPT + `DO=1`；
-  2. 用 `dial + WriteMsg + ReadMsgHeader` 循环读取，而不是直接 `dns.Client.Exchange`；
+  1. 查询必须通过 `filteredQueryCopy` 做浅拷贝（只读共享 Question/Answer/Ns，Extra 置空）后 `prepareFilteredQuery`：`CD=1`，设置 EDNS0 OPT + `DO=1`；原始请求及 Extra backing 不可被修改；
+  2. 从连接池租借/新建 `dns.Conn`，用 `WriteMsg` + 池化缓冲读取循环，而不是直接 `dns.Client.Exchange`；
   3. 只接受同时满足：ID 匹配、`Response=true`、`Opcode=Query`、Question 一致、`CheckingDisabled=true`、`IsEdns0() != nil` 的响应；
   4. 短包/unpack 错误记 `malformed_packet` 后继续读；网络错误/读超时返回；
   5. 每个丢弃原因必须通过 `dropCounter` 记录，并在 debug 日志输出 `reason`、`total`、`reason_total`；
   6. 返回前调用 `sanitizeFilteredResponse`：恢复客户端原始 `CD`，客户端没有 EDNS 时移除上游 OPT；
-  7. 不要用 `len(Extra) > 0` 代替 OPT 校验。
+  7. 不要用 `len(Extra) > 0` 代替 OPT 校验；池化读缓冲必须在 `Unpack` 完成后归还。
 - 丢弃原因常量：`malformed_packet`、`id_mismatch`、`invalid_response`、`question_mismatch`、`cd_not_echoed`、`missing_edns`。
 - `filter = "kernel"` 只负责发送 BIND9 形状查询并依赖外部 iptables/BPF 规则；README 的 kernel 章节有完整 iptables 命令，不能假设 pudns 自动安装规则。
 - 当前网络环境曾观察到：`8.8.8.8`/`8.8.4.4` UDP 可用；`1.1.1.1`/`1.0.0.1` 及 IPv6 Cloudflare UDP 53 可用，但 DoT/DoH 不稳定或不通；DoH 尚未实现。网络相关测试必须保持 opt-in（`PUDNS_NETWORK_TEST=1`），不要让默认单测依赖公网。
@@ -208,9 +221,13 @@ dns.Server (UDP, 一个或多个 listen 地址)
 - NXDOMAIN key 使用 `Key.AsNXDomain()`，同 name/class 跨 QTYPE 命中，命中时改写响应 Question QTYPE；NODATA 使用原始 `(name,qtype,qclass)` key。
 - 缓存核心优化不能回退：
   - 缓存存 `[]byte` wire，不存可变的 `*dns.Msg`；
+  - `responseCache` 分片独立加锁，`lookup` 合并正缓存/NXDOMAIN 查找；每请求只取一次 `now`；
+  - `cacheEntry` 使用侵入式链表、紧凑时间/offset/size 字段，不再引入 `container/list`；
   - `writeCachedResponse` 必须走池化缓冲、复制 wire、改 ID、按需改 QTYPE、递减 TTL；
-  - 保持缓存命中路径低分配/零分配（参见 `internal/server/bench_test.go`）。
-- 修改缓存逻辑后运行 `go test -race ./...` 和 `make bench`，重点看 `ServeDNSCacheHit`、`ServeDNSCacheHitParallel`。
+  - 保持缓存命中路径低分配/零分配（参见 `internal/server/bench_test.go` 与 `cache_perf_test.go`）；
+  - 响应打包 `m.Compress = true` 并通过池化 scratch + 精确长度 copy；缓存和 singleflight 只共享不可变 wire bytes，waiter 写响应时复制到池化缓冲并只改 ID；
+  - singleflight key 必须包含响应相关查询标志（opcode/RD/CD/AD/EDNS 存在性/DO/UDP size/version），等待者永远不能共享可变 `*dns.Msg`；leader 的 panic/pack 失败/写失败路径必须释放 waiter 并清理 map。
+- 修改缓存逻辑后运行 `go test -race ./...` 和 `make bench`，重点看 `ServeDNSCacheHit`、`ServeDNSCacheHitParallel`、`ServeDNSCacheHitSharded*`。
 
 ### 5.5 内嵌资源与列表
 
@@ -256,9 +273,14 @@ make net-bench      # 需要 PUDNS_NETWORK_TEST=1，访问 8.8.8.8
   - 使用结构化键值对（`slog.Debug("...", "key", value)`），不要用 `log.Printf`/`fmt.Printf`；
   - 热路径先 `if logging.Enabled(level) { ... }` 再构造字段；
   - 用户可见的丢弃原因、计数、请求路径日志保持字段名稳定（`upstream`、`query`、`reason`、`total`、`reason_total` 等）。
+- 上游子系统约束：
+  - 连接只在单次请求租借期内使用，禁止多个 goroutine 共享同一个 `*dns.Conn`；成功返回池、超时/错误/取消关闭丢弃；
+  - 空闲连接池有界（`maxIdleConnsPerAddr`），DoT 启用 TLS session cache；
+  - `filter` 校验、丢弃原因常量、日志字段稳定；`filter = "user"` 不修改原始 `dns.Msg`，共享只读 section 时 Extra 必须另行构造；
+  - 健康状态记录失败次数、冷却与 EWMA RTT，健康地址保持配置顺序；`hedge_delay` 默认 0 关闭，避免默认放大上游流量。
 - 并发：
   - `Server.ServeDNS` 并发执行；共享状态必须加锁或使用不可变只读数据；
-  - 缓存 wire、请求消息和响应消息不要跨 goroutine 共享可变引用；
+  - 缓存 wire、请求消息和响应消息不要跨 goroutine 共享可变引用；单飞等待者只读共享不可变 wire，并各自重写 ID；
   - `sync.Pool` 归还前恢复切片长度，缓冲区不足时不要强行写回池。
 - 配置/CLI：
   - 新配置项必须有默认值、启动期校验和 README 示例；
@@ -274,8 +296,8 @@ make net-bench      # 需要 PUDNS_NETWORK_TEST=1，访问 8.8.8.8
 - 服务端目前只有 UDP listener，没有 TCP DNS listener；上游有 TCP/DoT 客户端，但没有 DoH 客户端/服务端。
 - `-test` 目前只查 A 记录；临时 listener 监听 `127.0.0.1` 的随机 UDP 端口，查询走正常 `ServeDNS`。
 - 防污染 `user` 模式无法检查 IP 头中的 IP ID/DF，也无法在用户态可靠阻止伪造 TCP RST；需要 neatdns 等价效果使用 `kernel` 模式并部署 README 的 iptables/BPF 规则。
-- 多上游是顺序尝试，不是并发竞速/健康检查；地址越多，全部超时时的最坏延迟越高（每次 attempt 可能等待 2 秒默认读超时）。
+- 多上游正常按配置顺序尝试，失败地址在短暂冷却期内降级；可配置 `hedge_delay` 做延迟并发对冲，默认关闭。地址越多，全部超时时的最坏延迟越高（每次 attempt 上限由 `timeout` 控制，默认 2 秒）。
 - 列表在进程启动时加载并内嵌到二进制；更新列表必须重新构建/重启或部署新 Release。
-- 缓存 `max_size` 是近似统计，淘汰按插入顺序而非严格 LRU；`minimal-responses`、限流、ACL、RPZ、fail2ban、统计接口和信号热重载尚未实现（配置/列表变更需重启服务）。
+- 缓存 `max_size` 是近似统计，分片预算下高热度 shard 可能先于全局总量淘汰；`minimal-responses`、限流、ACL、RPZ、fail2ban、统计接口和信号热重载尚未实现（配置/列表变更需重启服务）。
 - Go 模块的 `origin` 是 SSH 地址；迁移仓库后若 `git pull` 报找不到 `refs/heads/master`，检查 `git config remote.origin.fetch` 应为 `+refs/heads/*:refs/remotes/origin/*`，不要沿用旧 `Xuanwo/atomdns` 的 master-only refspec。
 - 每日发布 workflow 运行期间可能有人类提交推送到 `main`；推送步骤必须保留 `fetch + rebase + 重试`，否则会出现 `HEAD -> main (fetch first)`。
